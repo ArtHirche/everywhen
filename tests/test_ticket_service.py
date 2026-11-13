@@ -6,10 +6,8 @@ import discord
 from ticket_service import (
     build_ticket_overwrites,
     format_rating_stars,
-    get_ticket_placeholder,
     parse_ticket_embed,
     sanitize_channel_name,
-    ticket_options,
     user_is_staff,
 )
 
@@ -22,16 +20,6 @@ class TicketServiceTests(unittest.TestCase):
     def test_sanitize_channel_name(self):
         self.assertEqual(sanitize_channel_name("João da Silva!"), "ticket-joao-da-silva")
         self.assertEqual(sanitize_channel_name("  Teste  "), "ticket-teste")
-
-    def test_placeholder_for_known_ticket_type(self):
-        self.assertIn("acusado", get_ticket_placeholder("🚨 Denúncia").lower())
-        self.assertIn("problema", get_ticket_placeholder("🛠️ Suporte Geral").lower())
-
-    def test_ticket_options_only_include_supported_types(self):
-        self.assertEqual(
-            [option["value"] for option in ticket_options()],
-            ["🚨 Denúncia", "🛠️ Suporte Geral"],
-        )
 
     def test_user_is_staff_by_role(self):
         staff_role = object()

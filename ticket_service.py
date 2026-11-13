@@ -7,12 +7,6 @@ from typing import Any
 
 import discord
 
-
-TICKET_PRESET_PLACEHOLDERS = {
-    "🚨 Denúncia": "Informe o acusado, o ocorrido e links de provas (se houver)...",
-    "🛠️ Suporte Geral": "Qual o motivo do seu contato? Descreva sua dúvida ou problema...",
-}
-
 TICKET_CREATOR_FIELD = "👤 Autor"
 TICKET_CATEGORY_FIELD = "📂 Categoria"
 TICKET_STAFF_FIELD = "👮 Staffer Responsável"
@@ -46,10 +40,6 @@ def parse_ticket_embed(embed: Any) -> TicketMetadata | None:
         reason=reason,
         staffer_id=int(staffer_match.group(1)) if staffer_match else None,
     )
-
-
-def get_ticket_placeholder(ticket_type: str) -> str:
-    return TICKET_PRESET_PLACEHOLDERS.get(ticket_type, "Descreva o motivo / detalhes...")
 
 
 def format_rating_stars(nota: int) -> str:
@@ -106,18 +96,3 @@ def build_ticket_overwrites(guild: Any, user: Any, staff_role: Any | None) -> di
     return overwrites
 
 
-def ticket_options() -> list[dict[str, str]]:
-    return [
-        {
-            "label": "Denúncia",
-            "value": "🚨 Denúncia",
-            "description": "Reporte um membro ou quebra de regras",
-            "emoji": "🚨",
-        },
-        {
-            "label": "Outro Motivo / Suporte",
-            "value": "🛠️ Suporte Geral",
-            "description": "Abra um ticket especificando qualquer outro motivo",
-            "emoji": "🛠️",
-        },
-    ]

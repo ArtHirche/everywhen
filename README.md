@@ -6,10 +6,12 @@ servidor Discord.
 ## Funcionalidades
 
 - Abertura de tickets para denúncias e suporte geral.
+- Interface administrativa para personalizar o painel e gerenciar suas opções.
 - Canais privados com controles para a equipe assumir ou fechar tickets.
 - Restauração dos controles de tickets abertos após reiniciar o bot.
 - Avaliação opcional do atendimento, pública ou anônima.
 - Comandos slash e comandos com prefixo `!`.
+- Configurações administrativas persistidas localmente em SQLite por servidor.
 
 Consulte [COMMANDS.md](COMMANDS.md) para a lista completa de comandos e ações.
 
@@ -58,7 +60,16 @@ Depois de configurar o ambiente, inicie o bot:
 python bot.py
 ```
 
-Use `/setup` ou `!setup` em um canal para publicar o painel de tickets.
+Use `/setup` ou `!setup` em um canal para abrir o editor visual. Nele, o
+administrador pode alterar os textos e a cor do embed (em hexadecimal, como
+`#5865F2`), adicionar/editar/remover opções, escolher o emoji de cada opção em
+um menu e publicar ou atualizar o painel. Opções novas usam uma dica padrão no
+formulário de abertura. `/painel_tickets` publica diretamente a configuração
+atual.
+
+As configurações ficam no arquivo local `ticket_config.sqlite3`, que é ignorado
+pelo Git. Inclua backups desse arquivo se precisar preservar as configurações
+ao migrar o bot para outro ambiente.
 
 ## Testes
 

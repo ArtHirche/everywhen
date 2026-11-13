@@ -10,14 +10,48 @@ from config import settings, validate_settings
 from ticket_service import (
     build_ticket_overwrites,
     format_rating_stars,
-    get_ticket_placeholder,
     parse_ticket_embed,
     sanitize_channel_name,
-    ticket_options,
     user_is_staff,
+)
+from ticket_store import (
+    DEFAULT_TICKET_CONFIG,
+    DEFAULT_NEW_TICKET_PROMPT,
+    MAX_TICKET_CHOICES,
+    TicketChoice,
+    TicketConfigStore,
+    TicketPanelConfig,
 )
 
 logger = logging.getLogger(__name__)
+
+EMOJI_CHOICES = (
+    ("🎫", "Atendimento"),
+    ("🚨", "Alerta"),
+    ("🛠️", "Suporte"),
+    ("📖", "Leitura"),
+    ("📦", "Pedido"),
+    ("💳", "Pagamento"),
+    ("🔒", "Segurança"),
+    ("👤", "Conta"),
+    ("🎮", "Jogos"),
+    ("📝", "Relatório"),
+    ("📩", "Mensagem"),
+    ("🛡️", "Moderação"),
+    ("❓", "Dúvida"),
+    ("⚙️", "Configuração"),
+    ("🆘", "Ajuda"),
+    ("📚", "Informações"),
+    ("💬", "Conversa"),
+    ("🔧", "Problema técnico"),
+    ("📢", "Aviso"),
+    ("🧾", "Fatura"),
+    ("🚚", "Entrega"),
+    ("🔑", "Acesso"),
+    ("🏠", "Comunidade"),
+    ("⭐", "Destaque"),
+    ("__none__", "Sem emoji"),
+)
 
 
 class TicketBot(commands.Bot):
@@ -27,10 +61,51 @@ class TicketBot(commands.Bot):
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self._restored_ticket_message_ids: set[int] = set()
+        self.ticket_store = TicketConfigStore()
 
     async def setup_hook(self):
-        self.add_view(PainelTicketView())
+        self.add_view(PainelTicketView(self.ticket_store, DEFAULT_TICKET_CONFIG))
         await self.tree.sync()
+
+    async def refresh_ticket_panels(
+        self,
+        guild_id: int,
+        config: TicketPanelConfig | None = None,
+    ) -> list[int]:
+        config = config or self.ticket_store.get_config(guild_id)
+        failed_channels = []
+        for channel_id, message_id in self.ticket_store.list_panels(guild_id):
+            channel = self.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(channel_id)
+                except discord.NotFound:
+                    self.ticket_store.remove_panel(guild_id, channel_id)
+                    continue
+                except discord.Forbidden:
+                    logger.warning("Cannot access saved ticket panel channel %s", channel_id)
+                    failed_channels.append(channel_id)
+                    continue
+                except discord.HTTPException:
+                    logger.exception("Failed to fetch saved ticket panel channel %s", channel_id)
+                    failed_channels.append(channel_id)
+                    continue
+
+            try:
+                message = await channel.fetch_message(message_id)
+                await message.edit(
+                    embed=criar_embed_painel_tickets(config),
+                    view=PainelTicketView(self.ticket_store, config),
+                )
+            except discord.NotFound:
+                self.ticket_store.remove_panel(guild_id, channel_id)
+            except discord.Forbidden:
+                logger.warning("Cannot update saved ticket panel %s", message_id)
+                failed_channels.append(channel_id)
+            except discord.HTTPException:
+                logger.exception("Discord rejected the update for ticket panel %s", message_id)
+                failed_channels.append(channel_id)
+        return failed_channels
 
     async def restore_open_ticket_views(self):
         restored = 0
@@ -311,12 +386,13 @@ class ControleTicketView(ui.View):
 
 
 class CriarTicketModal(ui.Modal):
-    def __init__(self, tipo_ticket: str, placeholder_texto: str):
-        super().__init__(title=f"Abrir Ticket: {tipo_ticket}")
-        self.tipo_ticket = tipo_ticket
+    def __init__(self, choice: TicketChoice):
+        super().__init__(title=f"Abrir ticket: {choice.label}"[:45])
+        self.choice = choice
+        self.tipo_ticket = choice.label
         self.motivo = ui.TextInput(
             label="Descreva o motivo / detalhes",
-            placeholder=placeholder_texto,
+            placeholder=choice.prompt,
             style=discord.TextStyle.paragraph,
             required=True,
             min_length=5,
@@ -371,32 +447,710 @@ class CriarTicketModal(ui.Modal):
 
 
 class PainelTicketView(ui.View):
-    def __init__(self):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        config: TicketPanelConfig,
+    ):
         super().__init__(timeout=None)
+        self.store = store
+        self.ticket_select = ui.Select(
+            placeholder="📂 Selecione o tipo de atendimento...",
+            custom_id="painel_ticket_select",
+            options=[
+                discord.SelectOption(
+                    label=choice.label,
+                    value=choice.id,
+                    description=choice.description or None,
+                    emoji=choice.emoji,
+                )
+                for choice in config.choices
+            ],
+        )
+        self.ticket_select.callback = self.selecionar_preset
+        self.add_item(self.ticket_select)
 
-    @ui.select(
-        placeholder="📂 Selecione o tipo de atendimento...",
-        custom_id="painel_ticket_select",
-        options=[discord.SelectOption(**option) for option in ticket_options()],
-    )
-    async def selecionar_preset(self, interaction: discord.Interaction, select: ui.Select):
-        escolha = select.values[0]
-        ticket_types = {option["value"] for option in ticket_options()}
-        if escolha not in ticket_types:
-            await interaction.response.edit_message(view=PainelTicketView())
+    async def selecionar_preset(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            return await interaction.response.send_message(
+                "Este painel só pode ser usado dentro do servidor.",
+                ephemeral=True,
+            )
+
+        selected_ids = (interaction.data or {}).get("values", [])
+        if not selected_ids:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida.",
+                ephemeral=True,
+            )
+
+        config = self.store.get_config(interaction.guild_id)
+        choice = next(
+            (item for item in config.choices if item.id == selected_ids[0]),
+            None,
+        )
+        current_view = PainelTicketView(self.store, config)
+        if choice is None:
+            await interaction.response.edit_message(
+                embed=criar_embed_painel_tickets(config),
+                view=current_view,
+            )
             await interaction.followup.send(
-                "Essa opção foi removida. O painel foi atualizado; escolha uma opção disponível.",
+                "Essa opção não está mais disponível. O painel foi atualizado.",
                 ephemeral=True,
             )
             return
 
-        await interaction.message.edit(view=PainelTicketView())
+        await interaction.message.edit(
+            embed=criar_embed_painel_tickets(config),
+            view=current_view,
+        )
+        await interaction.response.send_modal(CriarTicketModal(choice))
+
+
+def criar_embed_painel_tickets(config: TicketPanelConfig) -> discord.Embed:
+    return discord.Embed(
+        title=config.title,
+        description=config.description,
+        color=discord.Color(config.color),
+    )
+
+
+def criar_embed_setup(
+    config: TicketPanelConfig,
+    selected_choice_id: str | None = None,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title="⚙️ Configuração do painel de tickets",
+        description=(
+            "Edite o conteúdo e as opções sem alterar o código. "
+            "As mudanças também atualizam os painéis já publicados."
+        ),
+        color=discord.Color(config.color),
+    )
+    embed.add_field(name="Título", value=config.title, inline=False)
+    embed.add_field(name="Cor do embed", value=f"#{config.color:06X}", inline=False)
+    embed.add_field(
+        name="Texto do painel",
+        value=config.description[:1024],
+        inline=False,
+    )
+    lines = [
+        f"{choice.emoji + ' ' if choice.emoji else ''}**{choice.label[:45]}**"
+        + (f" — {choice.description[:28]}" if choice.description else "")
+        for choice in config.choices[:8]
+    ]
+    if len(config.choices) > 8:
+        lines.append(f"... e mais {len(config.choices) - 8} opções.")
+    embed.add_field(
+        name=f"Opções configuradas ({len(config.choices)}/{MAX_TICKET_CHOICES})",
+        value="\n".join(lines),
+        inline=False,
+    )
+    selected = next(
+        (choice for choice in config.choices if choice.id == selected_choice_id),
+        None,
+    )
+    if selected:
+        embed.add_field(
+            name="Opção selecionada",
+            value=f"**{selected.label}**\n"
+            f"{selected.description or 'Sem descrição'}\n"
+            f"Dica do formulário: {selected.prompt}",
+            inline=False,
+        )
+    return embed
+
+
+def mensagem_atualizacao_paineis(
+    mensagem: str,
+    failed_channel_ids: list[int],
+) -> str:
+    if not failed_channel_ids:
+        return mensagem
+    channels = ", ".join(f"<#{channel_id}>" for channel_id in failed_channel_ids)
+    return (
+        f"{mensagem} Não foi possível atualizar o(s) painel(is) em {channels}; "
+        "verifique as permissões do bot e tente publicar novamente."
+    )
+
+
+async def publicar_painel_tickets(
+    channel: discord.abc.Messageable,
+    guild_id: int,
+    config: TicketPanelConfig,
+) -> discord.Message:
+    store = bot.ticket_store
+    channel_id = channel.id
+    message_id = store.get_panel(guild_id, channel_id)
+    view = PainelTicketView(store, config)
+    embed = criar_embed_painel_tickets(config)
+
+    if message_id is not None:
+        try:
+            message = await channel.fetch_message(message_id)
+        except discord.NotFound:
+            store.remove_panel(guild_id, channel_id)
+        else:
+            return await message.edit(embed=embed, view=view)
+
+    async for old_message in channel.history(limit=100):
+        if not old_message.embeds:
+            continue
+        if not any(
+            getattr(component, "custom_id", None) == "painel_ticket_select"
+            for row in old_message.components
+            for component in getattr(row, "children", [])
+        ):
+            continue
+        store.record_panel(guild_id, channel_id, old_message.id)
+        return await old_message.edit(embed=embed, view=view)
+
+    message = await channel.send(embed=embed, view=view)
+    store.record_panel(guild_id, channel_id, message.id)
+    return message
+
+
+def setup_interaction_authorized(
+    interaction: discord.Interaction,
+    guild_id: int,
+    owner_id: int,
+) -> bool:
+    permissions = getattr(interaction.user, "guild_permissions", None)
+    return (
+        interaction.guild_id == guild_id
+        and interaction.user.id == owner_id
+        and bool(permissions and permissions.administrator)
+    )
+
+
+class TicketSetupView(ui.View):
+    def __init__(
+        self,
+        guild_id: int,
+        owner_id: int,
+        channel_id: int,
+        store: TicketConfigStore,
+        config: TicketPanelConfig,
+        selected_choice_id: str | None = None,
+    ):
+        super().__init__(timeout=900)
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.channel_id = channel_id
+        self.store = store
+        self.selected_choice_id = selected_choice_id
+        self.choice_select = ui.Select(
+            placeholder="Selecione uma opção para editar ou remover",
+            custom_id="ticket_setup_choice_select",
+            options=[
+                discord.SelectOption(
+                    label=choice.label,
+                    value=choice.id,
+                    description=choice.description[:100] or None,
+                    emoji=choice.emoji,
+                )
+                for choice in config.choices
+            ],
+            row=0,
+        )
+        self.choice_select.callback = self.selecionar_opcao
+        self.add_item(self.choice_select)
+        for item in self.children:
+            label = getattr(item, "label", None)
+            if label == "✏️ Editar opção":
+                item.disabled = selected_choice_id is None
+            elif label == "🗑️ Remover opção":
+                item.disabled = (
+                    selected_choice_id is None or len(config.choices) <= 1
+                )
+            elif label == "➕ Adicionar opção":
+                item.disabled = len(config.choices) >= MAX_TICKET_CHOICES
+
+    async def _authorize(self, interaction: discord.Interaction) -> bool:
+        if setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return True
+        await interaction.response.send_message(
+            "Somente o administrador que iniciou esta configuração pode alterá-la.",
+            ephemeral=True,
+        )
+        return False
+
+    async def selecionar_opcao(self, interaction: discord.Interaction):
+        if not await self._authorize(interaction):
+            return
+        values = (interaction.data or {}).get("values", [])
+        if not values:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida.",
+                ephemeral=True,
+            )
+        config = self.store.get_config(self.guild_id)
+        self.selected_choice_id = values[0]
+        for item in self.children:
+            label = getattr(item, "label", None)
+            if label == "✏️ Editar opção":
+                item.disabled = False
+            elif label == "🗑️ Remover opção":
+                item.disabled = len(config.choices) <= 1
+        await interaction.response.edit_message(
+            embed=criar_embed_setup(config, self.selected_choice_id),
+            view=self,
+        )
+
+    @ui.button(label="✏️ Editar textos e cor", style=discord.ButtonStyle.secondary, row=1)
+    async def editar_textos(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
         await interaction.response.send_modal(
-            CriarTicketModal(
-                tipo_ticket=escolha,
-                placeholder_texto=get_ticket_placeholder(escolha),
+            TicketPanelTextModal(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                self.selected_choice_id,
+                config,
+                interaction.message,
             )
         )
+
+    @ui.button(label="➕ Adicionar opção", style=discord.ButtonStyle.success, row=1)
+    async def adicionar_opcao(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        if len(config.choices) >= MAX_TICKET_CHOICES:
+            return await interaction.response.send_message(
+                f"O Discord permite no máximo {MAX_TICKET_CHOICES} opções.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            "Selecione o emoji da nova opção:",
+            view=TicketChoiceEmojiView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                self.selected_choice_id,
+                interaction.message,
+            ),
+            ephemeral=True,
+        )
+
+    @ui.button(label="✏️ Editar opção", style=discord.ButtonStyle.primary, row=2)
+    async def editar_opcao(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        choice = next(
+            (item for item in config.choices if item.id == self.selected_choice_id),
+            None,
+        )
+        if choice is None:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida primeiro.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            "Selecione o emoji da opção:",
+            view=TicketChoiceEmojiView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                choice.id,
+                interaction.message,
+                choice,
+            ),
+            ephemeral=True,
+        )
+
+    @ui.button(label="🗑️ Remover opção", style=discord.ButtonStyle.danger, row=2)
+    async def remover_opcao(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        choice = next(
+            (item for item in config.choices if item.id == self.selected_choice_id),
+            None,
+        )
+        if choice is None:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida primeiro.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            f"Confirma remover **{choice.label}**? Esta ação não pode ser desfeita.",
+            view=ConfirmarRemocaoOpcaoView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                choice.id,
+                interaction.message,
+            ),
+            ephemeral=True,
+        )
+
+    @ui.button(
+        label="📢 Publicar / atualizar painel",
+        style=discord.ButtonStyle.success,
+        row=3,
+    )
+    async def publicar_painel(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        if interaction.channel is None:
+            return await interaction.response.send_message(
+                "Não foi possível identificar o canal para publicar o painel.",
+                ephemeral=True,
+            )
+        await interaction.response.defer(ephemeral=True)
+        config = self.store.get_config(self.guild_id)
+        try:
+            message = await publicar_painel_tickets(
+                interaction.channel,
+                self.guild_id,
+                config,
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "O bot não tem permissão para publicar neste canal.",
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            logger.exception("Failed to publish ticket panel in channel %s", self.channel_id)
+            return await interaction.followup.send(
+                "O Discord não conseguiu publicar o painel. Tente novamente.",
+                ephemeral=True,
+            )
+        await interaction.followup.send(
+            f"✅ Painel publicado ou atualizado: {message.jump_url}",
+            ephemeral=True,
+        )
+
+
+class TicketPanelTextModal(ui.Modal, title="Editar textos e cor do painel"):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        config: TicketPanelConfig,
+        dashboard_message: discord.Message,
+    ):
+        super().__init__()
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.selected_choice_id = selected_choice_id
+        self.dashboard_message = dashboard_message
+        self.title_input = ui.TextInput(
+            label="Título do painel",
+            default=config.title,
+            max_length=256,
+        )
+        self.description_input = ui.TextInput(
+            label="Texto de apresentação",
+            default=config.description,
+            style=discord.TextStyle.paragraph,
+            max_length=4000,
+        )
+        self.color_input = ui.TextInput(
+            label="Cor do embed (hex)",
+            placeholder="#5865F2",
+            default=f"#{config.color:06X}",
+            min_length=6,
+            max_length=7,
+        )
+        self.add_item(self.title_input)
+        self.add_item(self.description_input)
+        self.add_item(self.color_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        try:
+            config = self.store.update_panel_text(
+                self.guild_id,
+                self.title_input.value,
+                self.description_input.value,
+                self.color_input.value,
+            )
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        failed_channels = await bot.refresh_ticket_panels(self.guild_id, config)
+        await self.dashboard_message.edit(
+            embed=criar_embed_setup(config, self.selected_choice_id),
+            view=TicketSetupView(
+                self.guild_id,
+                self.owner_id,
+                self.dashboard_message.channel.id,
+                self.store,
+                config,
+                self.selected_choice_id,
+            ),
+        )
+        await interaction.followup.send(
+            mensagem_atualizacao_paineis(
+                "✅ Textos e cor do painel salvos.",
+                failed_channels,
+            ),
+            ephemeral=True,
+        )
+
+
+class TicketChoiceModal(ui.Modal):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        dashboard_message: discord.Message,
+        choice: TicketChoice | None = None,
+        selected_emoji: str | None = None,
+    ):
+        super().__init__(title="Editar opção de ticket" if choice else "Adicionar opção")
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.selected_choice_id = selected_choice_id
+        self.dashboard_message = dashboard_message
+        self.choice_id = choice.id if choice else None
+        label = self._strip_leading_emoji(choice.label) if choice else None
+        if selected_emoji is None:
+            selected_emoji = self._preferred_emoji(choice)
+        self.emoji = None if selected_emoji == "__none__" else selected_emoji
+        self.existing_prompt = choice.prompt if choice else DEFAULT_NEW_TICKET_PROMPT
+        self.label_input = ui.TextInput(
+            label="Nome da opção (sem emoji)",
+            default=label,
+            max_length=100,
+        )
+        self.description_input = ui.TextInput(
+            label="Descrição curta (opcional)",
+            default=choice.description if choice and choice.description else None,
+            required=False,
+            max_length=100,
+        )
+        self.add_item(self.label_input)
+        self.add_item(self.description_input)
+
+    @staticmethod
+    def _leading_emoji(label: str) -> str | None:
+        for emoji, _ in sorted(
+            (item for item in EMOJI_CHOICES if item[0] != "__none__"),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        ):
+            if label.startswith(emoji):
+                return emoji
+        return None
+
+    @classmethod
+    def _strip_leading_emoji(cls, label: str) -> str:
+        emoji = cls._leading_emoji(label)
+        return label[len(emoji):].lstrip() if emoji else label
+
+    @classmethod
+    def _preferred_emoji(cls, choice: TicketChoice | None) -> str:
+        if choice is None:
+            return "🎫"
+        available_emojis = {value for value, _ in EMOJI_CHOICES}
+        if choice.emoji in available_emojis:
+            return choice.emoji
+        return cls._leading_emoji(choice.label) or "__none__"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        try:
+            if self.choice_id is None:
+                config = self.store.add_choice(
+                    self.guild_id,
+                    self.label_input.value,
+                    self.description_input.value,
+                    DEFAULT_NEW_TICKET_PROMPT,
+                    self.emoji,
+                )
+                selected_choice_id = config.choices[-1].id
+                message = "✅ Opção adicionada."
+            else:
+                config = self.store.update_choice(
+                    self.guild_id,
+                    self.choice_id,
+                    self.label_input.value,
+                    self.description_input.value,
+                    self.existing_prompt,
+                    self.emoji,
+                )
+                selected_choice_id = self.choice_id
+                message = "✅ Opção atualizada."
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        failed_channels = await bot.refresh_ticket_panels(self.guild_id, config)
+        await self.dashboard_message.edit(
+            embed=criar_embed_setup(config, selected_choice_id),
+            view=TicketSetupView(
+                self.guild_id,
+                self.owner_id,
+                self.dashboard_message.channel.id,
+                self.store,
+                config,
+                selected_choice_id,
+            ),
+        )
+        await interaction.followup.send(
+            mensagem_atualizacao_paineis(message, failed_channels),
+            ephemeral=True,
+        )
+
+
+class TicketChoiceEmojiSelect(ui.Select):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        dashboard_message: discord.Message,
+        choice: TicketChoice | None,
+    ):
+        selected_emoji = TicketChoiceModal._preferred_emoji(choice)
+        super().__init__(
+            placeholder="Selecione o emoji desta opção",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=emoji_label,
+                    value=emoji_value,
+                    emoji=emoji_value if emoji_value != "__none__" else None,
+                    default=emoji_value == selected_emoji,
+                )
+                for emoji_value, emoji_label in EMOJI_CHOICES
+            ],
+        )
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.selected_choice_id = selected_choice_id
+        self.dashboard_message = dashboard_message
+        self.choice = choice
+
+    async def callback(self, interaction: discord.Interaction):
+        if not setup_interaction_authorized(
+            interaction,
+            self.guild_id,
+            self.owner_id,
+        ):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        await interaction.response.send_modal(
+            TicketChoiceModal(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                self.selected_choice_id,
+                self.dashboard_message,
+                self.choice,
+                self.values[0],
+            )
+        )
+
+
+class TicketChoiceEmojiView(ui.View):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        dashboard_message: discord.Message,
+        choice: TicketChoice | None = None,
+    ):
+        super().__init__(timeout=180)
+        self.add_item(
+            TicketChoiceEmojiSelect(
+                store,
+                guild_id,
+                owner_id,
+                selected_choice_id,
+                dashboard_message,
+                choice,
+            )
+        )
+
+
+class ConfirmarRemocaoOpcaoView(ui.View):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        choice_id: str,
+        dashboard_message: discord.Message,
+    ):
+        super().__init__(timeout=60)
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.choice_id = choice_id
+        self.dashboard_message = dashboard_message
+
+    @ui.button(label="Confirmar remoção", style=discord.ButtonStyle.danger)
+    async def confirmar(self, interaction: discord.Interaction, button: ui.Button):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        try:
+            config = self.store.remove_choice(self.guild_id, self.choice_id)
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        failed_channels = await bot.refresh_ticket_panels(self.guild_id, config)
+        await self.dashboard_message.edit(
+            embed=criar_embed_setup(config),
+            view=TicketSetupView(
+                self.guild_id,
+                self.owner_id,
+                self.dashboard_message.channel.id,
+                self.store,
+                config,
+            ),
+        )
+        await interaction.followup.send(
+            mensagem_atualizacao_paineis("✅ Opção removida.", failed_channels),
+            ephemeral=True,
+        )
+        self.stop()
+
+    @ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: ui.Button):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        await interaction.response.edit_message(
+            content="Remoção cancelada.",
+            view=None,
+        )
+        self.stop()
 
 
 @bot.event
@@ -405,41 +1159,64 @@ async def on_ready():
     await bot.restore_open_ticket_views()
 
 
-def criar_embed_painel_tickets() -> discord.Embed:
-    return discord.Embed(
-        title="🎧 Central de Suporte e Atendimento",
-        description=(
-            "Precisa de ajuda ou quer falar com a nossa equipe?\n"
-            "Selecione uma das opções no menu abaixo para abrir um **ticket privado**:\n\n"
-            "🚨 **Denúncia:** Reporte comportamentos inadequados com sigilo.\n"
-            "🛠️ **Outro Motivo / Suporte:** Tire dúvidas ou solicite auxílio geral."
-        ),
-        color=discord.Color.blurple(),
-    )
-
-
-async def enviar_painel_tickets(interaction: discord.Interaction):
-    embed = criar_embed_painel_tickets()
-    await interaction.channel.send(embed=embed, view=PainelTicketView())
-    await interaction.response.send_message("✅ Painel enviado!", ephemeral=True)
-
-
 @bot.tree.command(
     name="setup",
-    description="Configura o canal atual com o painel de abertura de tickets",
+    description="Abre a interface para configurar o painel de tickets",
 )
 @discord.app_commands.checks.has_permissions(administrator=True)
 async def setup(interaction: discord.Interaction):
-    await enviar_painel_tickets(interaction)
+    if interaction.guild_id is None or interaction.channel is None:
+        return await interaction.response.send_message(
+            "O setup só pode ser usado em um canal do servidor.",
+            ephemeral=True,
+        )
+    config = bot.ticket_store.get_config(interaction.guild_id)
+    await interaction.response.send_message(
+        embed=criar_embed_setup(config),
+        view=TicketSetupView(
+            interaction.guild_id,
+            interaction.user.id,
+            interaction.channel.id,
+            bot.ticket_store,
+            config,
+        ),
+    )
 
 
 @bot.tree.command(
     name="painel_tickets",
-    description="Envia o painel de criação de tickets no canal atual",
+    description="Publica ou atualiza o painel configurado no canal atual",
 )
 @discord.app_commands.checks.has_permissions(administrator=True)
 async def painel_tickets(interaction: discord.Interaction):
-    await enviar_painel_tickets(interaction)
+    if interaction.guild_id is None or interaction.channel is None:
+        return await interaction.response.send_message(
+            "Este comando só pode ser usado em um canal do servidor.",
+            ephemeral=True,
+        )
+    await interaction.response.defer(ephemeral=True)
+    config = bot.ticket_store.get_config(interaction.guild_id)
+    try:
+        message = await publicar_painel_tickets(
+            interaction.channel,
+            interaction.guild_id,
+            config,
+        )
+    except discord.Forbidden:
+        return await interaction.followup.send(
+            "O bot não tem permissão para publicar neste canal.",
+            ephemeral=True,
+        )
+    except discord.HTTPException:
+        logger.exception("Failed to publish ticket panel in channel %s", interaction.channel.id)
+        return await interaction.followup.send(
+            "O Discord não conseguiu publicar o painel. Tente novamente.",
+            ephemeral=True,
+        )
+    await interaction.followup.send(
+        f"✅ Painel publicado ou atualizado: {message.jump_url}",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="ping", description="Exibe a latência atual do bot")
@@ -451,11 +1228,22 @@ async def ping(interaction: discord.Interaction):
     )
 
 
-@bot.command(name="setup", help="Publica o painel de abertura de tickets neste canal.")
+@bot.command(name="setup", help="Abre a interface para configurar os tickets.")
 @commands.has_permissions(administrator=True)
 async def setup_prefix(ctx: commands.Context):
-    await ctx.send(embed=criar_embed_painel_tickets(), view=PainelTicketView())
-    await ctx.send("✅ Painel de tickets publicado!")
+    if ctx.guild is None:
+        return
+    config = bot.ticket_store.get_config(ctx.guild.id)
+    await ctx.send(
+        embed=criar_embed_setup(config),
+        view=TicketSetupView(
+            ctx.guild.id,
+            ctx.author.id,
+            ctx.channel.id,
+            bot.ticket_store,
+            config,
+        ),
+    )
 
 
 @bot.command(name="ping", help="Exibe a latência atual do bot.")
@@ -478,7 +1266,7 @@ async def ajuda(ctx: commands.Context):
     embed.add_field(
         name="Comandos de prefixo",
         value=(
-            "`!setup` — publica o painel de tickets (administradores).\n"
+            "`!setup` — abre o editor de tickets (administradores).\n"
             "`!ping` — mostra a latência do bot.\n"
             "`!ajuda`, `!help`, `!commands` ou `!comandos` — exibe esta ajuda."
         ),
@@ -487,8 +1275,8 @@ async def ajuda(ctx: commands.Context):
     embed.add_field(
         name="Comandos slash",
         value=(
-            "`/setup` — publica o painel de tickets (administradores).\n"
-            "`/painel_tickets` — alternativa compatível ao `/setup`.\n"
+            "`/setup` — abre o editor de tickets (administradores).\n"
+            "`/painel_tickets` — publica ou atualiza o painel configurado.\n"
             "`/ping` — mostra a latência do bot."
         ),
         inline=False,

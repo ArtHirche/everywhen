@@ -4,14 +4,14 @@
 
 ### `/setup`
 
-Publica o painel de abertura de tickets no canal em que o comando foi
-executado. Disponível apenas para administradores. O bot responde com uma
-confirmação privada (ephemeral).
+Abre a interface visual de configuração, disponível apenas para administradores.
+Nela, o administrador pode editar o título e o texto do painel, adicionar,
+editar ou remover opções e publicar/atualizar os painéis.
 
 ### `/painel_tickets`
 
-Comando legado com a mesma função de `/setup`, mantido para compatibilidade.
-Também é restrito a administradores.
+Publica ou atualiza diretamente o painel já configurado no canal atual.
+Disponível apenas para administradores.
 
 ### `/ping`
 
@@ -56,8 +56,22 @@ Os comandos abaixo podem ser usados em mensagens do servidor:
 
 ### `!setup`
 
-Publica o painel de abertura de tickets no canal atual. Disponível apenas para
+Abre a interface visual de configuração. Disponível apenas para
 administradores.
+
+Na interface, o administrador pode:
+
+- editar o título, o texto de apresentação e a cor do embed do painel
+  (hexadecimal, como `#5865F2`);
+- adicionar e editar opções (nome sem emoji, descrição e emoji selecionado em
+  um menu);
+- remover opções, com confirmação; pelo menos uma opção deve permanecer;
+- publicar ou atualizar o painel no canal atual.
+
+As configurações são salvas por servidor e os painéis publicados são
+atualizados quando as opções, textos ou cor mudam. O Discord permite até 25 opções
+por menu. Novas opções usam uma dica padrão no formulário de abertura; o emoji
+é configurado separadamente para padronizar o nome visível da opção.
 
 ### `!ping`
 
