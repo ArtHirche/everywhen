@@ -1,0 +1,72 @@
+# Everywhen — bot de tickets para Discord
+
+Bot para gerenciar tickets privados de atendimento, moderação e suporte em um
+servidor Discord.
+
+## Funcionalidades
+
+- Abertura de tickets para denúncias e suporte geral.
+- Canais privados com controles para a equipe assumir ou fechar tickets.
+- Restauração dos controles de tickets abertos após reiniciar o bot.
+- Avaliação opcional do atendimento, pública ou anônima.
+- Comandos slash e comandos com prefixo `!`.
+
+Consulte [COMMANDS.md](COMMANDS.md) para a lista completa de comandos e ações.
+
+## Requisitos
+
+- Python 3.10 ou superior.
+- Uma aplicação e um bot criados no [Discord Developer Portal](https://discord.com/developers/applications).
+- Permissões do bot para ver canais, gerenciar canais, enviar mensagens, enviar embeds e ler o histórico de mensagens.
+
+## Instalação
+
+Clone o repositório e entre na pasta do projeto. Crie e ative um ambiente
+virtual, depois instale as dependências:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Crie um arquivo `.env` na raiz do projeto:
+
+```env
+DISCORD_TOKEN=token_do_bot
+STAFF_ROLE_ID=
+AVALIACOES_CHANNEL_ID=
+CATEGORIA_TICKETS_ID=
+```
+
+`TOKEN` também pode ser usado no lugar de `DISCORD_TOKEN` por compatibilidade.
+Se ambos estiverem definidos, `DISCORD_TOKEN` tem prioridade. Os três IDs são
+opcionais; deixe o valor vazio se não for configurar algum deles.
+
+O arquivo `.env` está excluído do Git. Não adicione tokens ou outros segredos
+ao repositório.
+
+## Configuração do Discord
+
+No Developer Portal, habilite as intenções privilegiadas **Server Members
+Intent** e **Message Content Intent**. Convide o bot com os escopos `bot` e
+`applications.commands`, concedendo as permissões descritas acima.
+
+Depois de configurar o ambiente, inicie o bot:
+
+```powershell
+python bot.py
+```
+
+Use `/setup` ou `!setup` em um canal para publicar o painel de tickets.
+
+## Testes
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+## Licença
+
+Distribuído sob a licença [MIT](LICENSE). O aviso de copyright e o texto
+completo estão no arquivo `LICENSE`.
