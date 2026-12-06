@@ -1,1 +1,6 @@
 .env
+ticket_config.sqlite3
+ticket_config.sqlite3-*
+.venv/
+__pycache__/
+*.py[cod]

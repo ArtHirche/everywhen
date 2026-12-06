@@ -7,12 +7,6 @@ from typing import Any
 
 import discord
 
-
-TICKET_PRESET_PLACEHOLDERS = {
-    "🚨 Denúncia": "Informe o acusado, o ocorrido e links de provas (se houver)...",
-    "🛠️ Suporte Geral": "Qual o motivo do seu contato? Descreva sua dúvida ou problema...",
-}
-
 TICKET_CREATOR_FIELD = "👤 Autor"
 TICKET_CATEGORY_FIELD = "📂 Categoria"
 TICKET_STAFF_FIELD = "👮 Staffer Responsável"
@@ -48,10 +42,6 @@ def parse_ticket_embed(embed: Any) -> TicketMetadata | None:
     )
 
 
-def get_ticket_placeholder(ticket_type: str) -> str:
-    return TICKET_PRESET_PLACEHOLDERS.get(ticket_type, "Descreva o motivo / detalhes...")
-
-
 def format_rating_stars(nota: int) -> str:
     nota = max(0, min(5, int(nota)))
     estrelas_cheias = "⭐" * nota
@@ -79,14 +69,20 @@ def user_is_staff(member: Any, staff_role_id: int | None) -> bool:
     return bool(staff_role and staff_role in member.roles)
 
 
-def build_ticket_overwrites(guild: Any, user: Any, staff_role: Any | None) -> dict[Any, discord.PermissionOverwrite]:
+def build_ticket_overwrites(
+    guild: Any,
+    user: Any,
+    staff_role: Any | None,
+    *,
+    archived: bool = False,
+) -> dict[Any, discord.PermissionOverwrite]:
     overwrites: dict[Any, discord.PermissionOverwrite] = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
         user: discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True,
-            read_message_history=True,
-            attach_files=True,
+            view_channel=not archived,
+            send_messages=not archived,
+            read_message_history=not archived,
+            attach_files=not archived,
         ),
         guild.me: discord.PermissionOverwrite(
             view_channel=True,
@@ -106,18 +102,3 @@ def build_ticket_overwrites(guild: Any, user: Any, staff_role: Any | None) -> di
     return overwrites
 
 
-def ticket_options() -> list[dict[str, str]]:
-    return [
-        {
-            "label": "Denúncia",
-            "value": "🚨 Denúncia",
-            "description": "Reporte um membro ou quebra de regras",
-            "emoji": "🚨",
-        },
-        {
-            "label": "Outro Motivo / Suporte",
-            "value": "🛠️ Suporte Geral",
-            "description": "Abra um ticket especificando qualquer outro motivo",
-            "emoji": "🛠️",
-        },
-    ]

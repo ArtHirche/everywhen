@@ -1,5 +1,6 @@
-import asyncio
 import logging
+import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 
 import discord
@@ -10,14 +11,149 @@ from config import settings, validate_settings
 from ticket_service import (
     build_ticket_overwrites,
     format_rating_stars,
-    get_ticket_placeholder,
     parse_ticket_embed,
     sanitize_channel_name,
-    ticket_options,
     user_is_staff,
+)
+from ticket_store import (
+    DEFAULT_TICKET_CONFIG,
+    DEFAULT_NEW_TICKET_PROMPT,
+    MIN_CLOSE_SUMMARY_CHARS,
+    MAX_TICKET_CHOICES,
+    TicketChoice,
+    TicketConfigStore,
+    TicketEvent,
+    TicketPanelConfig,
+    TicketRecord,
 )
 
 logger = logging.getLogger(__name__)
+
+TICKET_ROLE_PAGE_SIZE = 23
+
+EMOJI_CHOICES = (
+    ("🎫", "Atendimento"),
+    ("🚨", "Alerta"),
+    ("🛠️", "Suporte"),
+    ("📖", "Leitura"),
+    ("📦", "Pedido"),
+    ("💳", "Pagamento"),
+    ("🔒", "Segurança"),
+    ("👤", "Conta"),
+    ("🎮", "Jogos"),
+    ("📝", "Relatório"),
+    ("📩", "Mensagem"),
+    ("🛡️", "Moderação"),
+    ("❓", "Dúvida"),
+    ("⚙️", "Configuração"),
+    ("🆘", "Ajuda"),
+    ("📚", "Informações"),
+    ("💬", "Conversa"),
+    ("🔧", "Problema técnico"),
+    ("📢", "Aviso"),
+    ("🧾", "Fatura"),
+    ("🚚", "Entrega"),
+    ("🔑", "Acesso"),
+    ("🏠", "Comunidade"),
+    ("⭐", "Destaque"),
+    ("__none__", "Sem emoji"),
+)
+
+
+def criar_embed_status_ticket(
+    source: discord.Embed | None,
+    ticket: TicketRecord,
+) -> discord.Embed:
+    embed = (
+        source.copy()
+        if source
+        else discord.Embed(title=f"🎫 Ticket de Atendimento — {ticket.ticket_type}")
+    )
+    archived = ticket.status == "archived"
+    embed.description = (
+        "🔒 Ticket arquivado. O histórico foi preservado."
+        if archived
+        else "Ticket aberto. A equipe poderá continuar o atendimento."
+    )
+    for index in reversed(range(len(embed.fields))):
+        if embed.fields[index].name in {
+            "📝 Resumo do atendimento",
+            "🔒 Finalizado por",
+        }:
+            embed.remove_field(index)
+
+    staff_value = (
+        f"<@{ticket.assigned_staff_id}>"
+        if ticket.assigned_staff_id
+        else "*Aguardando alguém assumir...*"
+    )
+    staff_field_index = next(
+        (
+            index
+            for index, field in enumerate(embed.fields)
+            if field.name == "👮 Staffer Responsável"
+        ),
+        None,
+    )
+    if staff_field_index is None:
+        embed.add_field(
+            name="👮 Staffer Responsável",
+            value=staff_value,
+            inline=True,
+        )
+    else:
+        embed.set_field_at(
+            staff_field_index,
+            name="👮 Staffer Responsável",
+            value=staff_value,
+            inline=True,
+        )
+    if archived:
+        embed.add_field(
+            name="📝 Resumo do atendimento",
+            value=ticket.closing_summary or "Sem resumo",
+            inline=False,
+        )
+        embed.add_field(
+            name="🔒 Finalizado por",
+            value=f"<@{ticket.closed_by_id}>",
+            inline=True,
+        )
+    return embed
+
+
+def criar_embed_ticket(ticket: TicketRecord) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"🎫 Ticket de Atendimento — {ticket.ticket_type}",
+        description="Aguarde, um membro da equipe irá atendê-lo em breve.",
+        color=discord.Color.green(),
+        timestamp=datetime.now(),
+    )
+    embed.add_field(
+        name="👤 Autor",
+        value=f"<@{ticket.creator_id}>",
+        inline=True,
+    )
+    embed.add_field(
+        name="📂 Categoria",
+        value=ticket.ticket_type,
+        inline=True,
+    )
+    embed.add_field(
+        name="👮 Staffer Responsável",
+        value=(
+            f"<@{ticket.assigned_staff_id}>"
+            if ticket.assigned_staff_id
+            else "*Aguardando alguém assumir...*"
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="📝 Motivo / Descrição",
+        value=ticket.reason,
+        inline=False,
+    )
+    return criar_embed_status_ticket(embed, ticket)
 
 
 class TicketBot(commands.Bot):
@@ -27,50 +163,311 @@ class TicketBot(commands.Bot):
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self._restored_ticket_message_ids: set[int] = set()
+        self.ticket_store = TicketConfigStore()
 
     async def setup_hook(self):
-        self.add_view(PainelTicketView())
+        self.add_view(PainelTicketView(self.ticket_store, DEFAULT_TICKET_CONFIG))
         await self.tree.sync()
+
+    def initialize_guild_settings(self, guild_id: int) -> TicketPanelConfig:
+        return self.ticket_store.initialize_legacy_settings(
+            guild_id,
+            settings.staff_role_id,
+            settings.avaliacoes_channel_id,
+            settings.categoria_tickets_id,
+        )
+
+    async def refresh_ticket_panels(
+        self,
+        guild_id: int,
+        config: TicketPanelConfig | None = None,
+    ) -> list[int]:
+        config = config or self.ticket_store.get_config(guild_id)
+        failed_channels = []
+        for channel_id, message_id in self.ticket_store.list_panels(guild_id):
+            channel = self.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(channel_id)
+                except discord.NotFound:
+                    self.ticket_store.remove_panel(guild_id, channel_id)
+                    continue
+                except discord.Forbidden:
+                    logger.warning("Cannot access saved ticket panel channel %s", channel_id)
+                    failed_channels.append(channel_id)
+                    continue
+                except discord.HTTPException:
+                    logger.exception("Failed to fetch saved ticket panel channel %s", channel_id)
+                    failed_channels.append(channel_id)
+                    continue
+
+            try:
+                message = await channel.fetch_message(message_id)
+                await message.edit(
+                    embed=criar_embed_painel_tickets(config),
+                    view=PainelTicketView(self.ticket_store, config),
+                )
+            except discord.NotFound:
+                self.ticket_store.remove_panel(guild_id, channel_id)
+            except discord.Forbidden:
+                logger.warning("Cannot update saved ticket panel %s", message_id)
+                failed_channels.append(channel_id)
+            except discord.HTTPException:
+                logger.exception("Discord rejected the update for ticket panel %s", message_id)
+                failed_channels.append(channel_id)
+        return failed_channels
 
     async def restore_open_ticket_views(self):
         restored = 0
         for guild in self.guilds:
-            for channel in guild.text_channels:
+            config = self.initialize_guild_settings(guild.id)
+            for channel in getattr(guild, "text_channels", []):
                 if not (channel.topic or "").startswith("Ticket de "):
                     continue
-
-                async for message in channel.history(limit=1, oldest_first=True):
-                    if message.id in self._restored_ticket_message_ids:
+                if self.ticket_store.get_ticket(channel.id):
+                    continue
+                try:
+                    async for message in channel.history(limit=1, oldest_first=True):
+                        if not message.embeds:
+                            break
+                        metadata = parse_ticket_embed(message.embeds[0])
+                        if metadata is None:
+                            break
+                        self.ticket_store.import_existing_ticket(
+                            guild.id,
+                            channel.id,
+                            message.id,
+                            metadata.creator_id,
+                            metadata.ticket_type,
+                            metadata.reason,
+                            metadata.staffer_id,
+                        )
                         break
-                    if not message.embeds:
-                        break
-
-                    metadata = parse_ticket_embed(message.embeds[0])
-                    if metadata is None:
-                        break
-
-                    self.add_view(
-                        ControleTicketView(
-                            criador=None,
-                            tipo_ticket=metadata.ticket_type,
-                            motivo=metadata.reason,
-                            criador_id=metadata.creator_id,
-                            criador_mention=f"<@{metadata.creator_id}>",
-                            staffer_id=metadata.staffer_id,
-                            staffer_mention=(
-                                f"<@{metadata.staffer_id}>"
-                                if metadata.staffer_id is not None
-                                else None
-                            ),
-                        ),
-                        message_id=message.id,
+                except (discord.Forbidden, discord.HTTPException, sqlite3.Error):
+                    logger.exception(
+                        "Could not import legacy ticket from channel %s",
+                        channel.id,
                     )
-                    self._restored_ticket_message_ids.add(message.id)
-                    restored += 1
-                    break
+
+            for channel_id in self.ticket_store.fail_incomplete_ticket_creations(
+                guild.id
+            ):
+                channel = guild.get_channel(channel_id)
+                if channel is None:
+                    continue
+                try:
+                    await channel.delete(reason="Recuperação de ticket incompleto")
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.exception(
+                        "Could not delete incomplete ticket channel %s",
+                        channel_id,
+                    )
+
+            for ticket in self.ticket_store.get_restorable_tickets(guild.id):
+                if ticket.message_id in self._restored_ticket_message_ids:
+                    continue
+                channel = guild.get_channel(ticket.channel_id)
+                if channel is None:
+                    try:
+                        channel = await self.fetch_channel(ticket.channel_id)
+                    except discord.NotFound:
+                        logger.warning(
+                            "Ticket channel %s no longer exists",
+                            ticket.channel_id,
+                        )
+                        self.ticket_store.mark_ticket_missing(ticket.ticket_id)
+                        continue
+                    except (discord.Forbidden, discord.HTTPException):
+                        logger.exception(
+                            "Could not restore ticket channel %s",
+                            ticket.channel_id,
+                        )
+                        continue
+                try:
+                    message = await channel.fetch_message(ticket.message_id)
+                except discord.NotFound:
+                    logger.warning(
+                        "Ticket control message %s no longer exists",
+                        ticket.message_id,
+                    )
+                    try:
+                        view = (
+                            TicketArchivedView(self.ticket_store, ticket)
+                            if ticket.status == "archived"
+                            else ControleTicketView(self.ticket_store, ticket)
+                        )
+                        message = await channel.send(
+                            embed=criar_embed_ticket(ticket),
+                            view=view,
+                        )
+                        ticket = self.ticket_store.update_ticket_message(
+                            ticket.ticket_id,
+                            message.id,
+                        )
+                    except (discord.Forbidden, discord.HTTPException, sqlite3.Error):
+                        logger.exception(
+                            "Could not recreate ticket controls for channel %s",
+                            ticket.channel_id,
+                        )
+                        continue
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.exception(
+                        "Could not fetch ticket control message %s",
+                        ticket.message_id,
+                    )
+                    continue
+
+                if ticket.status == "closing":
+                    try:
+                        archived_ticket = await archive_ticket_channel(
+                            ticket,
+                            channel,
+                            message,
+                            self.ticket_store,
+                            config,
+                            guild,
+                        )
+                        self.add_view(
+                            TicketArchivedView(self.ticket_store, archived_ticket),
+                            message_id=archived_ticket.message_id,
+                        )
+                    except (discord.HTTPException, ValueError, sqlite3.Error):
+                        logger.exception(
+                            "Could not finish archiving ticket %s after restart",
+                            ticket.channel_id,
+                        )
+                        continue
+                elif ticket.status == "archived":
+                    try:
+                        await message.edit(
+                            embed=criar_embed_status_ticket(message.embeds[0], ticket),
+                            view=TicketArchivedView(self.ticket_store, ticket),
+                        )
+                    except discord.HTTPException:
+                        logger.exception(
+                            "Could not refresh archived ticket controls %s",
+                            ticket.channel_id,
+                        )
+                    self.add_view(
+                        TicketArchivedView(self.ticket_store, ticket),
+                        message_id=ticket.message_id,
+                    )
+                else:
+                    try:
+                        await message.edit(
+                            embed=criar_embed_status_ticket(message.embeds[0], ticket),
+                            view=ControleTicketView(self.ticket_store, ticket),
+                        )
+                    except discord.HTTPException:
+                        logger.exception(
+                            "Could not refresh open ticket controls %s",
+                            ticket.channel_id,
+                        )
+                    self.add_view(
+                        ControleTicketView(self.ticket_store, ticket),
+                        message_id=ticket.message_id,
+                    )
+                self._restored_ticket_message_ids.add(ticket.message_id)
+                restored += 1
+
+            await self.flush_ticket_logs(guild.id)
 
         if restored:
-            logger.info("Restored controls for %s open ticket(s)", restored)
+            logger.info("Restored controls for %s ticket(s)", restored)
+
+    async def flush_ticket_logs(self, guild_id: int) -> int:
+        config = self.ticket_store.get_config(guild_id)
+        if config.logs_channel_id is None:
+            return len(self.ticket_store.list_pending_ticket_events(guild_id))
+        channel = self.get_channel(config.logs_channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(config.logs_channel_id)
+            except discord.NotFound:
+                logger.warning(
+                    "Ticket log channel %s no longer exists",
+                    config.logs_channel_id,
+                )
+                return len(self.ticket_store.list_pending_ticket_events(guild_id))
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not access ticket log channel %s",
+                    config.logs_channel_id,
+                )
+                return len(self.ticket_store.list_pending_ticket_events(guild_id))
+        if not isinstance(channel, discord.TextChannel):
+            logger.warning(
+                "Configured ticket log channel %s is not a text channel",
+                config.logs_channel_id,
+            )
+            return len(self.ticket_store.list_pending_ticket_events(guild_id))
+
+        failed = 0
+        for event in self.ticket_store.list_pending_ticket_events(guild_id):
+            try:
+                await channel.send(
+                    embed=criar_embed_log_ticket(event),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                logger.exception(
+                    "Could not deliver ticket log event %s",
+                    event.event_id,
+                )
+                failed += 1
+                continue
+            try:
+                self.ticket_store.mark_ticket_event_delivered(event.event_id)
+            except sqlite3.Error:
+                logger.exception(
+                    "Could not mark ticket log event %s as delivered",
+                    event.event_id,
+                )
+                failed += 1
+        return failed
+
+    async def refresh_ticket_staff_access(
+        self,
+        guild_id: int,
+        config: TicketPanelConfig,
+    ) -> list[int]:
+        guild = self.get_guild(guild_id)
+        if guild is None:
+            return []
+        staff_role = guild.get_role(config.staff_role_id) if config.staff_role_id else None
+        failed_channels = []
+        for ticket in self.ticket_store.get_restorable_tickets(guild_id):
+            channel = guild.get_channel(ticket.channel_id)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(ticket.channel_id)
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.exception(
+                        "Could not access ticket channel %s to update staff access",
+                        ticket.channel_id,
+                    )
+                    failed_channels.append(ticket.channel_id)
+                    continue
+            creator = guild.get_member(ticket.creator_id) or discord.Object(
+                id=ticket.creator_id
+            )
+            try:
+                await channel.edit(
+                    overwrites=build_ticket_overwrites(
+                        guild,
+                        creator,
+                        staff_role,
+                        archived=ticket.status in {"closing", "archived"},
+                    ),
+                    reason="Atualização do cargo de atendimento",
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not update staff access for ticket %s",
+                    ticket.channel_id,
+                )
+                failed_channels.append(ticket.channel_id)
+        return failed_channels
 
 
 bot = TicketBot()
@@ -92,11 +489,32 @@ class ComentarioAvaliacaoModal(ui.Modal, title="Comentário da Avaliação (Opci
 
     async def on_submit(self, interaction: discord.Interaction):
         avaliacao = self.view_avaliacao
-        canal_avaliacoes = (
-            bot.get_channel(settings.avaliacoes_channel_id)
-            if settings.avaliacoes_channel_id is not None
-            else None
-        )
+        if avaliacao.ratings_channel_id is None:
+            return await interaction.response.send_message(
+                "O canal de avaliações não está configurado. Avise a equipe.",
+                ephemeral=True,
+            )
+        canal_avaliacoes = bot.get_channel(avaliacao.ratings_channel_id)
+        if canal_avaliacoes is None:
+            try:
+                canal_avaliacoes = await bot.fetch_channel(
+                    avaliacao.ratings_channel_id
+                )
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                logger.exception(
+                    "Could not access ratings channel %s",
+                    avaliacao.ratings_channel_id,
+                )
+                return await interaction.response.send_message(
+                    "Não foi possível enviar a avaliação porque o canal está "
+                    "indisponível. Avise a equipe.",
+                    ephemeral=True,
+                )
+        if not isinstance(canal_avaliacoes, discord.TextChannel):
+            return await interaction.response.send_message(
+                "O canal de avaliações configurado não é um canal de texto.",
+                ephemeral=True,
+            )
 
         autor_texto = (
             "🕵️ Anônimo"
@@ -104,32 +522,41 @@ class ComentarioAvaliacaoModal(ui.Modal, title="Comentário da Avaliação (Opci
             else f"{interaction.user.mention} (`{interaction.user.name}`)"
         )
 
-        if canal_avaliacoes:
-            embed = discord.Embed(
-                title="📊 Nova Avaliação de Atendimento",
-                color=discord.Color.gold() if avaliacao.nota >= 3 else discord.Color.orange(),
-                timestamp=datetime.now(),
-            )
+        embed = discord.Embed(
+            title="📊 Nova Avaliação de Atendimento",
+            color=discord.Color.gold() if avaliacao.nota >= 3 else discord.Color.orange(),
+            timestamp=datetime.now(),
+        )
+        embed.add_field(
+            name="👮 Staffer Avaliado",
+            value=avaliacao.staffer.mention if avaliacao.staffer else "Não identificado",
+            inline=True,
+        )
+        embed.add_field(name="👤 Avaliado por", value=autor_texto, inline=True)
+        embed.add_field(name="📌 Categoria do Ticket", value=avaliacao.tipo_ticket, inline=True)
+        embed.add_field(name="🌟 Nota", value=format_rating_stars(avaliacao.nota), inline=False)
+
+        if self.comentario.value and self.comentario.value.strip():
             embed.add_field(
-                name="👮 Staffer Avaliado",
-                value=avaliacao.staffer.mention if avaliacao.staffer else "Não identificado",
-                inline=True,
+                name="💬 Comentário",
+                value=self.comentario.value.strip(),
+                inline=False,
             )
-            embed.add_field(name="👤 Avaliado por", value=autor_texto, inline=True)
-            embed.add_field(name="📌 Categoria do Ticket", value=avaliacao.tipo_ticket, inline=True)
-            embed.add_field(name="🌟 Nota", value=format_rating_stars(avaliacao.nota), inline=False)
 
-            if self.comentario.value and self.comentario.value.strip():
-                embed.add_field(
-                    name="💬 Comentário",
-                    value=self.comentario.value.strip(),
-                    inline=False,
-                )
+        if not self.anonimo and interaction.user.display_avatar:
+            embed.set_thumbnail(url=interaction.user.display_avatar.url)
 
-            if not self.anonimo and interaction.user.display_avatar:
-                embed.set_thumbnail(url=interaction.user.display_avatar.url)
-
+        try:
             await canal_avaliacoes.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception(
+                "Could not publish ticket rating to channel %s",
+                avaliacao.ratings_channel_id,
+            )
+            return await interaction.response.send_message(
+                "Não foi possível publicar sua avaliação. Tente novamente mais tarde.",
+                ephemeral=True,
+            )
 
         for item in avaliacao.children:
             item.disabled = True
@@ -145,10 +572,16 @@ class ComentarioAvaliacaoModal(ui.Modal, title="Comentário da Avaliação (Opci
 
 
 class AvaliacaoView(ui.View):
-    def __init__(self, staffer: discord.Member | discord.User | None, tipo_ticket: str):
+    def __init__(
+        self,
+        staffer: discord.Member | discord.User | None,
+        tipo_ticket: str,
+        ratings_channel_id: int | None,
+    ):
         super().__init__(timeout=86400)
         self.staffer = staffer
         self.tipo_ticket = tipo_ticket
+        self.ratings_channel_id = ratings_channel_id
         self.nota: int | None = None
 
     @ui.select(
@@ -197,30 +630,11 @@ class AvaliacaoView(ui.View):
 
 
 class ControleTicketView(ui.View):
-    def __init__(
-        self,
-        criador: discord.Member | discord.User | None,
-        tipo_ticket: str,
-        motivo: str,
-        *,
-        criador_id: int | None = None,
-        criador_mention: str | None = None,
-        staffer_id: int | None = None,
-        staffer_mention: str | None = None,
-    ):
+    def __init__(self, store: TicketConfigStore, ticket: TicketRecord):
         super().__init__(timeout=None)
-        self.criador = criador
-        self.criador_id = criador.id if criador else criador_id
-        self.criador_mention = criador.mention if criador else criador_mention
-        if self.criador_id is None or self.criador_mention is None:
-            raise ValueError("O criador do ticket precisa ter ID e menção.")
-        self.tipo_ticket = tipo_ticket
-        self.motivo = motivo
-        self.staffer_responsavel: discord.Member | discord.User | None = None
-        self.staffer_responsavel_id = staffer_id
-        self.staffer_responsavel_mention = staffer_mention
-
-        if staffer_id is not None:
+        self.store = store
+        self.ticket = ticket
+        if ticket.assigned_staff_id is not None:
             assume_button = next(
                 item for item in self.children
                 if getattr(item, "custom_id", None) == "assumir_ticket_btn"
@@ -230,93 +644,416 @@ class ControleTicketView(ui.View):
             assume_button.style = discord.ButtonStyle.secondary
 
     def usuario_eh_staff(self, member: discord.Member) -> bool:
-        return user_is_staff(member, settings.staff_role_id)
+        config = self.store.get_config(self.ticket.guild_id)
+        return user_is_staff(member, config.staff_role_id)
 
     @ui.button(label="Assumir Ticket", style=discord.ButtonStyle.primary, emoji="✋", custom_id="assumir_ticket_btn")
     async def assumir_ticket(self, interaction: discord.Interaction, button: ui.Button):
-        if not self.usuario_eh_staff(interaction.user):
+        if (
+            interaction.guild_id != self.ticket.guild_id
+            or not self.usuario_eh_staff(interaction.user)
+        ):
             return await interaction.response.send_message(
-                "❌ Apenas membros da **Moderação** podem assumir tickets!",
+                "❌ Apenas a equipe configurada pode assumir tickets!",
                 ephemeral=True,
             )
 
-        self.staffer_responsavel = interaction.user
-        self.staffer_responsavel_id = interaction.user.id
-        self.staffer_responsavel_mention = interaction.user.mention
+        try:
+            ticket = self.store.claim_ticket(
+                interaction.channel.id,
+                interaction.user.id,
+            )
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+        self.ticket = ticket
         button.disabled = True
         button.label = f"Assumido por {interaction.user.display_name}"
         button.style = discord.ButtonStyle.secondary
 
         embed = interaction.message.embeds[0]
-        embed.set_field_at(
-            index=2,
-            name="👮 Staffer Responsável",
-            value=interaction.user.mention,
-            inline=True,
-        )
+        for index, field in enumerate(embed.fields):
+            if field.name == "👮 Staffer Responsável":
+                embed.set_field_at(
+                    index,
+                    name="👮 Staffer Responsável",
+                    value=interaction.user.mention,
+                    inline=True,
+                )
+                break
 
         await interaction.response.edit_message(embed=embed, view=self)
         await interaction.channel.send(
-            f"✅ O staffer {interaction.user.mention} assumiu este ticket e irá atendê-lo, {self.criador_mention}!"
+            f"✅ O staffer {interaction.user.mention} assumiu este ticket "
+            f"e irá atendê-lo, <@{ticket.creator_id}>!",
+            allowed_mentions=discord.AllowedMentions(users=[interaction.user]),
         )
+        await bot.flush_ticket_logs(ticket.guild_id)
 
     @ui.button(label="Fechar Ticket", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="fechar_ticket_btn")
     async def fechar_ticket(self, interaction: discord.Interaction, button: ui.Button):
-        if not self.usuario_eh_staff(interaction.user):
+        if (
+            interaction.guild_id != self.ticket.guild_id
+            or not self.usuario_eh_staff(interaction.user)
+        ):
             return await interaction.response.send_message(
-                "❌ Apenas membros da **Moderação** podem fechar o ticket!",
+                "❌ Apenas a equipe configurada pode fechar tickets!",
+                ephemeral=True,
+            )
+        await interaction.response.send_modal(
+            TicketCloseSummaryModal(
+                self.store,
+                self.ticket,
+                interaction.message,
+            )
+        )
+
+
+class TicketCloseSummaryModal(ui.Modal, title="Finalizar ticket"):
+    resumo = ui.TextInput(
+        label=f"Resumo do atendimento (mín. {MIN_CLOSE_SUMMARY_CHARS} caracteres)",
+        placeholder="Descreva o que foi feito e como o caso foi resolvido.",
+        style=discord.TextStyle.paragraph,
+        min_length=MIN_CLOSE_SUMMARY_CHARS,
+        max_length=1000,
+    )
+
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        ticket: TicketRecord,
+        ticket_message: discord.Message,
+    ):
+        super().__init__()
+        self.store = store
+        self.ticket = ticket
+        self.ticket_message = ticket_message
+
+    async def on_submit(self, interaction: discord.Interaction):
+        config = self.store.get_config(self.ticket.guild_id)
+        if (
+            interaction.guild_id != self.ticket.guild_id
+            or not user_is_staff(interaction.user, config.staff_role_id)
+        ):
+            return await interaction.response.send_message(
+                "Apenas a equipe configurada pode finalizar este ticket.",
+                ephemeral=True,
+            )
+        try:
+            ticket = self.store.begin_close_ticket(
+                self.ticket.channel_id,
+                interaction.user.id,
+                self.resumo.value,
+            )
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await archive_ticket_channel(
+                ticket,
+                interaction.channel,
+                self.ticket_message,
+                self.store,
+                config,
+                interaction.guild,
+            )
+        except (
+            discord.Forbidden,
+            discord.HTTPException,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
+            logger.exception("Could not archive ticket %s", ticket.channel_id)
+            if isinstance(exc, sqlite3.Error):
+                return await interaction.followup.send(
+                    "O banco de tickets falhou durante o fechamento. A equipe deve "
+                    "verificar o estado do canal e os logs do bot antes de tentar novamente.",
+                    ephemeral=True,
+                )
+            current_ticket = self.store.get_ticket(ticket.channel_id)
+            if current_ticket and current_ticket.status == "archived":
+                return await interaction.followup.send(
+                    "O ticket foi arquivado e o histórico está preservado, mas o "
+                    "bot não conseguiu atualizar os controles da mensagem. "
+                    "Os controles serão reparados na próxima inicialização.",
+                    ephemeral=True,
+                )
+            self.store.cancel_close_ticket(ticket.channel_id)
+            return await interaction.followup.send(
+                "Não foi possível arquivar o ticket. Ele continua aberto; "
+                "verifique as permissões e tente novamente.",
                 ephemeral=True,
             )
 
-        if self.staffer_responsavel_id is None:
-            self.staffer_responsavel = interaction.user
-            self.staffer_responsavel_id = interaction.user.id
-            self.staffer_responsavel_mention = interaction.user.mention
-        elif self.staffer_responsavel is None:
-            self.staffer_responsavel = await bot.fetch_user(
-                self.staffer_responsavel_id
+        await send_ticket_rating_request(ticket, config)
+        pending_logs = len(
+            self.store.list_pending_ticket_events(ticket.guild_id)
+        )
+        confirmation = "✅ Ticket arquivado. O histórico foi preservado e a equipe pode reabri-lo pelo botão no canal."
+        if pending_logs:
+            confirmation += (
+                " O canal de logs está indisponível; o evento será reenviado "
+                "automaticamente."
             )
-
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(view=self)
-
-        await interaction.channel.send(
-            "🔒 **Ticket encerrado!** Este canal temporário será deletado em **5 segundos**..."
+        await interaction.followup.send(
+            confirmation,
+            ephemeral=True,
         )
 
-        try:
-            criador = self.criador or await bot.fetch_user(self.criador_id)
-            embed_dm = discord.Embed(
-                title="🌟 Avalie o seu Atendimento!",
-                description=(
-                    f"Olá {self.criador_mention}, seu ticket de **{self.tipo_ticket}** foi finalizado!\n\n"
-                    f"👮 **Atendido por:** {self.staffer_responsavel_mention}\n"
-                    f"📝 **Motivo inicial:** {self.motivo}\n\n"
-                    "Sua avaliação de **0 a 5 estrelas** é **opcional** e você pode escolher enviá-la de forma **pública** ou **anônima**."
-                ),
-                color=discord.Color.blurple(),
-            )
-            await criador.send(
-                embed=embed_dm,
-                view=AvaliacaoView(staffer=self.staffer_responsavel, tipo_ticket=self.tipo_ticket),
-            )
-        except discord.Forbidden:
-            logger.info("Could not send ticket rating DM to user %s", self.criador_id)
-        except discord.NotFound:
-            logger.warning("Ticket creator %s no longer exists", self.criador_id)
 
-        await asyncio.sleep(5)
-        await interaction.channel.delete(reason=f"Ticket fechado por {interaction.user}")
+class TicketArchivedView(ui.View):
+    def __init__(self, store: TicketConfigStore, ticket: TicketRecord):
+        super().__init__(timeout=None)
+        self.store = store
+        self.ticket = ticket
+
+    @ui.button(
+        label="Reabrir Ticket",
+        style=discord.ButtonStyle.success,
+        emoji="🔓",
+        custom_id="reabrir_ticket_btn",
+    )
+    async def reabrir_ticket(self, interaction: discord.Interaction, button: ui.Button):
+        config = self.store.get_config(self.ticket.guild_id)
+        if (
+            interaction.guild_id != self.ticket.guild_id
+            or not user_is_staff(interaction.user, config.staff_role_id)
+        ):
+            return await interaction.response.send_message(
+                "Apenas a equipe configurada pode reabrir este ticket.",
+                ephemeral=True,
+            )
+        guild = interaction.guild
+        channel = interaction.channel
+        if guild is None or channel is None:
+            return await interaction.response.send_message(
+                "Não foi possível identificar o servidor ou canal.",
+                ephemeral=True,
+            )
+        archive_category = guild.get_channel(config.archive_category_id)
+        if not isinstance(archive_category, discord.CategoryChannel):
+            return await interaction.response.send_message(
+                "A categoria de arquivamento não está configurada corretamente.",
+                ephemeral=True,
+            )
+        staff_role = guild.get_role(config.staff_role_id) if config.staff_role_id else None
+        creator = guild.get_member(self.ticket.creator_id) or discord.Object(
+            id=self.ticket.creator_id
+        )
+
+        await interaction.response.defer(ephemeral=True)
+        active_category = (
+            guild.get_channel(config.ticket_category_id)
+            if config.ticket_category_id
+            else None
+        )
+        if config.ticket_category_id and not isinstance(
+            active_category,
+            discord.CategoryChannel,
+        ):
+            return await interaction.followup.send(
+                "A categoria de tickets ativos não existe mais.",
+                ephemeral=True,
+            )
+        try:
+            await channel.edit(
+                category=active_category,
+                overwrites=build_ticket_overwrites(guild, creator, staff_role),
+                reason=f"Ticket reaberto por {interaction.user}",
+            )
+            ticket = self.store.reopen_ticket(channel.id, interaction.user.id)
+        except ValueError as exc:
+            try:
+                await channel.edit(
+                    category=archive_category,
+                    overwrites=build_ticket_overwrites(
+                        guild,
+                        creator,
+                        staff_role,
+                        archived=True,
+                    ),
+                    reason="Reabertura não concluída",
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not roll back failed reopening of ticket %s",
+                    channel.id,
+                )
+                return await interaction.followup.send(
+                    "A reabertura não foi registrada e o canal não pôde ser "
+                    "rearquivado. A equipe deve revisar o acesso manualmente.",
+                    ephemeral=True,
+                )
+            return await interaction.followup.send(str(exc), ephemeral=True)
+        except sqlite3.Error:
+            logger.exception("Could not save reopened ticket %s", channel.id)
+            try:
+                await channel.edit(
+                    category=archive_category,
+                    overwrites=build_ticket_overwrites(
+                        guild,
+                        creator,
+                        staff_role,
+                        archived=True,
+                    ),
+                    reason="Falha ao registrar reabertura",
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not restore archived permissions for ticket %s",
+                    channel.id,
+                )
+            return await interaction.followup.send(
+                "O banco de tickets falhou ao registrar a reabertura. A equipe "
+                "deve verificar o canal antes de tentar novamente.",
+                ephemeral=True,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not reopen ticket %s", channel.id)
+            return await interaction.followup.send(
+                "Não foi possível reabrir o canal. Verifique as permissões do bot.",
+                ephemeral=True,
+            )
+
+        embed = criar_embed_status_ticket(
+            interaction.message.embeds[0],
+            ticket,
+        )
+        try:
+            await interaction.message.edit(
+                embed=embed,
+                view=ControleTicketView(self.store, ticket),
+            )
+        except discord.HTTPException:
+            bot.add_view(
+                ControleTicketView(self.store, ticket),
+                message_id=ticket.message_id,
+            )
+            logger.exception(
+                "Ticket %s reopened but its control message could not be updated",
+                ticket.channel_id,
+            )
+            return await interaction.followup.send(
+                "O ticket foi reaberto, mas não foi possível atualizar a mensagem "
+                "de controle. Os controles serão reparados na próxima inicialização.",
+                ephemeral=True,
+            )
+        bot.add_view(
+            ControleTicketView(self.store, ticket),
+            message_id=ticket.message_id,
+        )
+        await bot.flush_ticket_logs(ticket.guild_id)
+        await interaction.followup.send("✅ Ticket reaberto.", ephemeral=True)
+
+
+async def archive_ticket_channel(
+    ticket: TicketRecord,
+    channel: discord.abc.GuildChannel,
+    message: discord.Message,
+    store: TicketConfigStore,
+    config: TicketPanelConfig,
+    guild: discord.Guild,
+) -> TicketRecord:
+    archive_category = guild.get_channel(config.archive_category_id)
+    if not isinstance(archive_category, discord.CategoryChannel):
+        raise ValueError("A categoria de arquivamento não está configurada.")
+    creator = guild.get_member(ticket.creator_id) or discord.Object(
+        id=ticket.creator_id
+    )
+    staff_role = guild.get_role(config.staff_role_id) if config.staff_role_id else None
+
+    try:
+        await channel.edit(
+            category=archive_category,
+            overwrites=build_ticket_overwrites(
+                guild,
+                creator,
+                staff_role,
+                archived=True,
+            ),
+            reason=f"Ticket finalizado por {ticket.closed_by_id}",
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        store.cancel_close_ticket(ticket.channel_id)
+        raise
+
+    try:
+        archived_ticket = store.finish_close_ticket(ticket.channel_id)
+    except (ValueError, sqlite3.Error):
+        active_category = (
+            guild.get_channel(config.ticket_category_id)
+            if config.ticket_category_id
+            else None
+        )
+        try:
+            await channel.edit(
+                category=active_category,
+                overwrites=build_ticket_overwrites(
+                    guild,
+                    creator,
+                    staff_role,
+                ),
+                reason="Falha ao registrar o arquivamento",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception(
+                "Could not roll back channel permissions for ticket %s",
+                ticket.channel_id,
+            )
+        store.cancel_close_ticket(ticket.channel_id)
+        raise
+    embed = criar_embed_status_ticket(message.embeds[0], archived_ticket)
+    await message.edit(
+        embed=embed,
+        view=TicketArchivedView(store, archived_ticket),
+    )
+    await bot.flush_ticket_logs(ticket.guild_id)
+    return archived_ticket
+
+
+async def send_ticket_rating_request(
+    ticket: TicketRecord,
+    config: TicketPanelConfig,
+) -> None:
+    if config.ratings_channel_id is None:
+        return
+    try:
+        requester = await bot.fetch_user(ticket.creator_id)
+        staff_id = ticket.assigned_staff_id or ticket.closed_by_id
+        staffer = await bot.fetch_user(staff_id) if staff_id else None
+        embed = discord.Embed(
+            title="🌟 Avalie o seu atendimento",
+            description=(
+                f"Seu ticket de **{ticket.ticket_type}** foi finalizado.\n"
+                f"Motivo inicial: {ticket.reason}\n"
+                f"Resumo: {ticket.closing_summary}"
+            ),
+            color=discord.Color.blurple(),
+        )
+        await requester.send(
+            embed=embed,
+            view=AvaliacaoView(
+                staffer,
+                ticket.ticket_type,
+                config.ratings_channel_id,
+            ),
+        )
+    except discord.Forbidden:
+        logger.info("Could not send ticket rating DM to user %s", ticket.creator_id)
+    except discord.NotFound:
+        logger.warning("Ticket creator %s no longer exists", ticket.creator_id)
+    except discord.HTTPException:
+        logger.exception("Could not send rating request for ticket %s", ticket.ticket_id)
 
 
 class CriarTicketModal(ui.Modal):
-    def __init__(self, tipo_ticket: str, placeholder_texto: str):
-        super().__init__(title=f"Abrir Ticket: {tipo_ticket}")
-        self.tipo_ticket = tipo_ticket
+    def __init__(self, store: TicketConfigStore, choice: TicketChoice):
+        super().__init__(title=f"Abrir ticket: {choice.label}"[:45])
+        self.store = store
+        self.choice = choice
         self.motivo = ui.TextInput(
             label="Descreva o motivo / detalhes",
-            placeholder=placeholder_texto,
+            placeholder=choice.prompt,
             style=discord.TextStyle.paragraph,
             required=True,
             min_length=5,
@@ -327,76 +1064,1423 @@ class CriarTicketModal(ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
         usuario = interaction.user
-        cargo_staff = guild.get_role(settings.staff_role_id) if settings.staff_role_id else None
-
-        overwrites = build_ticket_overwrites(guild, usuario, cargo_staff)
-
-        categoria = (
-            guild.get_channel(settings.categoria_tickets_id)
-            if settings.categoria_tickets_id is not None
+        if guild is None or interaction.guild_id is None:
+            return await interaction.response.send_message(
+                "Tickets só podem ser abertos dentro de um servidor.",
+                ephemeral=True,
+            )
+        await interaction.response.defer(ephemeral=True)
+        config = bot.initialize_guild_settings(guild.id)
+        if config.logs_channel_id is None or config.archive_category_id is None:
+            return await interaction.followup.send(
+                "A equipe precisa configurar o canal de logs e a categoria "
+                "de tickets arquivados em `/setup` antes de receber tickets.",
+                ephemeral=True,
+            )
+        staff_role = guild.get_role(config.staff_role_id) if config.staff_role_id else None
+        logs_channel = (
+            guild.get_channel(config.logs_channel_id)
+            if config.logs_channel_id
             else None
         )
-        nome_canal = sanitize_channel_name(usuario.name)
-
-        canal_ticket = await guild.create_text_channel(
-            name=nome_canal,
-            category=categoria,
-            overwrites=overwrites,
-            topic=f"Ticket de {usuario.name} | Tipo: {self.tipo_ticket}",
+        archive_category = guild.get_channel(config.archive_category_id)
+        category = (
+            guild.get_channel(config.ticket_category_id)
+            if config.ticket_category_id
+            else None
         )
+        if (
+            staff_role is None
+            or not isinstance(logs_channel, discord.TextChannel)
+            or not isinstance(archive_category, discord.CategoryChannel)
+        ):
+            return await interaction.followup.send(
+                "A configuração do cargo da equipe, canal de logs ou categoria "
+                "de arquivo está inválida. Peça a um administrador para revisar `/setup`.",
+                ephemeral=True,
+            )
+        if config.ticket_category_id and not isinstance(category, discord.CategoryChannel):
+            return await interaction.followup.send(
+                "A categoria de tickets configurada não existe mais.",
+                ephemeral=True,
+            )
 
-        embed = discord.Embed(
-            title=f"🎫 Ticket de Atendimento — {self.tipo_ticket}",
-            description="Aguarde, um membro da nossa equipe irá atendê-lo em breve.",
-            color=discord.Color.green(),
-            timestamp=datetime.now(),
-        )
-        embed.add_field(name="👤 Autor", value=usuario.mention, inline=True)
-        embed.add_field(name="📂 Categoria", value=self.tipo_ticket, inline=True)
-        embed.add_field(name="👮 Staffer Responsável", value="*Aguardando staffer assumir...*", inline=True)
-        embed.add_field(name="📝 Motivo / Descrição", value=self.motivo.value, inline=False)
+        try:
+            ticket_id = self.store.create_ticket(
+                guild.id,
+                usuario.id,
+                self.choice.label,
+                self.motivo.value,
+            )
+        except ValueError as exc:
+            return await interaction.followup.send(str(exc), ephemeral=True)
+        except sqlite3.Error:
+            logger.exception("Could not reserve a ticket for user %s", usuario.id)
+            return await interaction.followup.send(
+                "O armazenamento dos tickets está indisponível. Tente novamente "
+                "em alguns instantes.",
+                ephemeral=True,
+            )
 
-        mencao_staff = cargo_staff.mention if cargo_staff else "@here"
+        channel = None
+        try:
+            channel = await guild.create_text_channel(
+                name=sanitize_channel_name(
+                    f"{usuario.name}-{self.choice.label}-{usuario.id}"
+                ),
+                category=category,
+                overwrites=build_ticket_overwrites(guild, usuario, staff_role),
+                topic=f"Ticket de {usuario.name} | Tipo: {self.choice.label}",
+            )
+            self.store.set_ticket_channel(ticket_id, channel.id)
+            ticket = self.store.get_ticket(channel.id)
+            message = await channel.send(
+                content=(
+                    f"🔔 Olá {usuario.mention}! Novo ticket. "
+                    f"Equipe: {staff_role.mention}"
+                ),
+                embed=criar_embed_ticket(ticket),
+                view=ControleTicketView(self.store, ticket),
+                allowed_mentions=discord.AllowedMentions(
+                    users=[usuario],
+                    roles=[staff_role],
+                ),
+            )
+            ticket = self.store.mark_ticket_open(ticket_id, message.id)
+            bot.add_view(
+                ControleTicketView(self.store, ticket),
+                message_id=message.id,
+            )
+            bot._restored_ticket_message_ids.add(message.id)
+        except (discord.Forbidden, discord.HTTPException, ValueError, sqlite3.Error):
+            try:
+                self.store.fail_ticket_creation(ticket_id)
+            except sqlite3.Error:
+                logger.exception("Could not release incomplete ticket %s", ticket_id)
+            if channel is not None:
+                try:
+                    await channel.delete(reason="Falha ao criar o ticket")
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.exception(
+                        "Could not clean up incomplete ticket channel %s",
+                        channel.id,
+                    )
+            logger.exception("Failed to create a ticket for user %s", usuario.id)
+            return await interaction.followup.send(
+                "Não foi possível criar o ticket. Verifique as permissões do bot "
+                "ou tente novamente mais tarde.",
+                ephemeral=True,
+            )
 
-        await canal_ticket.send(
-            content=f"🔔 Olá {usuario.mention}! Novo ticket aberto. Marcando a equipe: {mencao_staff}",
-            embed=embed,
-            view=ControleTicketView(criador=usuario, tipo_ticket=self.tipo_ticket, motivo=self.motivo.value),
-        )
-
-        await interaction.response.send_message(
-            f"✅ Seu ticket foi criado com sucesso em {canal_ticket.mention}!",
+        pending_logs = await bot.flush_ticket_logs(guild.id)
+        confirmation = f"✅ Seu ticket foi criado: {channel.mention}"
+        if pending_logs:
+            confirmation += (
+                " O canal de logs está indisponível no momento; os registros "
+                "serão reenviados automaticamente."
+            )
+        await interaction.followup.send(
+            confirmation,
             ephemeral=True,
         )
 
 
 class PainelTicketView(ui.View):
-    def __init__(self):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        config: TicketPanelConfig,
+    ):
         super().__init__(timeout=None)
+        self.store = store
+        self.ticket_select = ui.Select(
+            placeholder="📂 Selecione o tipo de atendimento...",
+            custom_id="painel_ticket_select",
+            options=[
+                discord.SelectOption(
+                    label=choice.label,
+                    value=choice.id,
+                    description=choice.description or None,
+                    emoji=choice.emoji,
+                )
+                for choice in config.choices
+            ],
+        )
+        self.ticket_select.callback = self.selecionar_preset
+        self.add_item(self.ticket_select)
 
-    @ui.select(
-        placeholder="📂 Selecione o tipo de atendimento...",
-        custom_id="painel_ticket_select",
-        options=[discord.SelectOption(**option) for option in ticket_options()],
-    )
-    async def selecionar_preset(self, interaction: discord.Interaction, select: ui.Select):
-        escolha = select.values[0]
-        ticket_types = {option["value"] for option in ticket_options()}
-        if escolha not in ticket_types:
-            await interaction.response.edit_message(view=PainelTicketView())
+    async def selecionar_preset(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            return await interaction.response.send_message(
+                "Este painel só pode ser usado dentro do servidor.",
+                ephemeral=True,
+            )
+
+        selected_ids = (interaction.data or {}).get("values", [])
+        if not selected_ids:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida.",
+                ephemeral=True,
+            )
+
+        config = self.store.get_config(interaction.guild_id)
+        choice = next(
+            (item for item in config.choices if item.id == selected_ids[0]),
+            None,
+        )
+        current_view = PainelTicketView(self.store, config)
+        if choice is None:
+            await interaction.response.edit_message(
+                embed=criar_embed_painel_tickets(config),
+                view=current_view,
+            )
             await interaction.followup.send(
-                "Essa opção foi removida. O painel foi atualizado; escolha uma opção disponível.",
+                "Essa opção não está mais disponível. O painel foi atualizado.",
                 ephemeral=True,
             )
             return
 
-        await interaction.message.edit(view=PainelTicketView())
+        if (
+            config.staff_role_id is None
+            or config.logs_channel_id is None
+            or config.archive_category_id is None
+        ):
+            return await interaction.response.send_message(
+                "O painel ainda não está pronto. A administração precisa "
+                "configurar o cargo da equipe, o canal de logs e a categoria "
+                "de arquivados em `/setup`.",
+                ephemeral=True,
+            )
+
+        await interaction.message.edit(
+            embed=criar_embed_painel_tickets(config),
+            view=current_view,
+        )
         await interaction.response.send_modal(
-            CriarTicketModal(
-                tipo_ticket=escolha,
-                placeholder_texto=get_ticket_placeholder(escolha),
+            CriarTicketModal(self.store, choice)
+        )
+
+
+def criar_embed_painel_tickets(config: TicketPanelConfig) -> discord.Embed:
+    return discord.Embed(
+        title=config.title,
+        description=config.description,
+        color=discord.Color(config.color),
+    )
+
+
+def criar_embed_setup(
+    config: TicketPanelConfig,
+    selected_choice_id: str | None = None,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title="⚙️ Configuração do painel de tickets",
+        description=(
+            "Edite o conteúdo e as opções sem alterar o código. "
+            "As mudanças também atualizam os painéis já publicados."
+        ),
+        color=discord.Color(config.color),
+    )
+    embed.add_field(name="Título", value=config.title, inline=False)
+    embed.add_field(name="Cor do embed", value=f"#{config.color:06X}", inline=False)
+    embed.add_field(
+        name="Tickets simultâneos por usuário",
+        value=str(config.max_open_tickets),
+        inline=True,
+    )
+    embed.add_field(
+        name="Texto do painel",
+        value=config.description[:1024],
+        inline=False,
+    )
+    lines = [
+        f"{choice.emoji + ' ' if choice.emoji else ''}**{choice.label[:45]}**"
+        + (f" — {choice.description[:28]}" if choice.description else "")
+        for choice in config.choices[:8]
+    ]
+    if len(config.choices) > 8:
+        lines.append(f"... e mais {len(config.choices) - 8} opções.")
+    embed.add_field(
+        name=f"Opções configuradas ({len(config.choices)}/{MAX_TICKET_CHOICES})",
+        value="\n".join(lines),
+        inline=False,
+    )
+    selected = next(
+        (choice for choice in config.choices if choice.id == selected_choice_id),
+        None,
+    )
+    if selected:
+        embed.add_field(
+            name="Opção selecionada",
+            value=f"**{selected.label}**\n"
+            f"{selected.description or 'Sem descrição'}\n"
+            f"Dica do formulário: {selected.prompt}",
+            inline=False,
+        )
+    return embed
+
+
+def criar_embed_log_ticket(event: TicketEvent) -> discord.Embed:
+    data = event.data
+    channel_id = data.get("channel_id")
+    channel_text = f"<#{channel_id}>" if channel_id else "Canal não disponível"
+    titles = {
+        "opened": "🎫 Ticket aberto",
+        "assigned": "✋ Ticket assumido",
+        "closed": "🔒 Ticket finalizado",
+        "reopened": "🔓 Ticket reaberto",
+    }
+    embed = discord.Embed(
+        title=titles.get(event.event_type, "📋 Atualização de ticket"),
+        color=(
+            discord.Color.red()
+            if event.event_type == "closed"
+            else discord.Color.green()
+        ),
+        timestamp=datetime.now(),
+    )
+    embed.add_field(name="Canal", value=channel_text, inline=True)
+    if data.get("ticket_type"):
+        embed.add_field(
+            name="Categoria",
+            value=str(data["ticket_type"]),
+            inline=True,
+        )
+    if data.get("creator_id"):
+        embed.add_field(
+            name="Solicitante",
+            value=f"<@{data['creator_id']}>",
+            inline=True,
+        )
+    if event.event_type == "opened":
+        embed.add_field(
+            name="Motivo informado",
+            value=str(data.get("reason") or "Sem detalhes"),
+            inline=False,
+        )
+    elif event.event_type == "assigned":
+        embed.add_field(
+            name="Atendente",
+            value=f"<@{data.get('staff_id')}>",
+            inline=True,
+        )
+    elif event.event_type == "closed":
+        assigned_id = data.get("assigned_staff_id")
+        embed.add_field(
+            name="Atendente que aceitou",
+            value=f"<@{assigned_id}>" if assigned_id else "Não foi assumido",
+            inline=True,
+        )
+        embed.add_field(
+            name="Finalizado por",
+            value=f"<@{data.get('closed_by_id')}>",
+            inline=True,
+        )
+        embed.add_field(
+            name="Resumo do atendimento",
+            value=str(data.get("summary") or "Sem resumo"),
+            inline=False,
+        )
+    elif event.event_type == "reopened":
+        embed.add_field(
+            name="Reaberto por",
+            value=f"<@{event.actor_id}>",
+            inline=True,
+        )
+    embed.set_footer(text=f"Evento {event.event_id}")
+    return embed
+
+
+def mensagem_atualizacao_paineis(
+    mensagem: str,
+    failed_channel_ids: list[int],
+    guild_id: int,
+    store: TicketConfigStore,
+) -> str:
+    updated_panels = [
+        (channel_id, message_id)
+        for channel_id, message_id in store.list_panels(guild_id)
+        if channel_id not in failed_channel_ids
+    ]
+    if updated_panels:
+        locations = ", ".join(
+            f"<#{channel_id}> ([abrir mensagem](https://discord.com/channels/"
+            f"{guild_id}/{channel_id}/{message_id}))"
+            for channel_id, message_id in updated_panels
+        )
+        mensagem += f" Mensagem editada em: {locations}."
+    elif not failed_channel_ids:
+        mensagem += " Nenhum painel publicado foi encontrado para editar."
+
+    if failed_channel_ids:
+        channels = ", ".join(f"<#{channel_id}>" for channel_id in failed_channel_ids)
+        mensagem += (
+            f" Não foi possível atualizar o(s) painel(is) em {channels}; "
+            "verifique as permissões do bot e tente publicar novamente."
+        )
+    return mensagem
+
+
+@dataclass(frozen=True)
+class TicketPanelPublishResult:
+    message: discord.Message
+    edited: bool
+
+
+async def publicar_painel_tickets(
+    channel: discord.abc.Messageable,
+    guild_id: int,
+    config: TicketPanelConfig,
+) -> TicketPanelPublishResult:
+    store = bot.ticket_store
+    channel_id = channel.id
+    message_id = store.get_panel(guild_id, channel_id)
+    view = PainelTicketView(store, config)
+    embed = criar_embed_painel_tickets(config)
+
+    if message_id is not None:
+        try:
+            message = await channel.fetch_message(message_id)
+        except discord.NotFound:
+            store.remove_panel(guild_id, channel_id)
+        else:
+            edited_message = await message.edit(embed=embed, view=view)
+            return TicketPanelPublishResult(edited_message, edited=True)
+
+    async for old_message in channel.history(limit=100):
+        if not old_message.embeds:
+            continue
+        if not any(
+            getattr(component, "custom_id", None) == "painel_ticket_select"
+            for row in old_message.components
+            for component in getattr(row, "children", [])
+        ):
+            continue
+        store.record_panel(guild_id, channel_id, old_message.id)
+        edited_message = await old_message.edit(embed=embed, view=view)
+        return TicketPanelPublishResult(edited_message, edited=True)
+
+    message = await channel.send(embed=embed, view=view)
+    store.record_panel(guild_id, channel_id, message.id)
+    return TicketPanelPublishResult(message, edited=False)
+
+
+def setup_interaction_authorized(
+    interaction: discord.Interaction,
+    guild_id: int,
+    owner_id: int,
+) -> bool:
+    permissions = getattr(interaction.user, "guild_permissions", None)
+    return (
+        interaction.guild_id == guild_id
+        and interaction.user.id == owner_id
+        and bool(permissions and permissions.administrator)
+    )
+
+
+class TicketSetupView(ui.View):
+    def __init__(
+        self,
+        guild_id: int,
+        owner_id: int,
+        channel_id: int,
+        store: TicketConfigStore,
+        config: TicketPanelConfig,
+        selected_choice_id: str | None = None,
+    ):
+        super().__init__(timeout=900)
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.channel_id = channel_id
+        self.store = store
+        self.selected_choice_id = selected_choice_id
+        self.choice_select = ui.Select(
+            placeholder="Selecione uma opção para editar ou remover",
+            custom_id="ticket_setup_choice_select",
+            options=[
+                discord.SelectOption(
+                    label=choice.label,
+                    value=choice.id,
+                    description=choice.description[:100] or None,
+                    emoji=choice.emoji,
+                )
+                for choice in config.choices
+            ],
+            row=0,
+        )
+        self.choice_select.callback = self.selecionar_opcao
+        self.add_item(self.choice_select)
+        for item in self.children:
+            label = getattr(item, "label", None)
+            if label == "✏️ Editar opção":
+                item.disabled = selected_choice_id is None
+            elif label == "🗑️ Remover opção":
+                item.disabled = (
+                    selected_choice_id is None or len(config.choices) <= 1
+                )
+            elif label == "➕ Adicionar opção":
+                item.disabled = len(config.choices) >= MAX_TICKET_CHOICES
+
+    async def _authorize(self, interaction: discord.Interaction) -> bool:
+        if setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return True
+        await interaction.response.send_message(
+            "Somente o administrador que iniciou esta configuração pode alterá-la.",
+            ephemeral=True,
+        )
+        return False
+
+    async def selecionar_opcao(self, interaction: discord.Interaction):
+        if not await self._authorize(interaction):
+            return
+        values = (interaction.data or {}).get("values", [])
+        if not values:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida.",
+                ephemeral=True,
+            )
+        config = self.store.get_config(self.guild_id)
+        self.selected_choice_id = values[0]
+        for item in self.children:
+            label = getattr(item, "label", None)
+            if label == "✏️ Editar opção":
+                item.disabled = False
+            elif label == "🗑️ Remover opção":
+                item.disabled = len(config.choices) <= 1
+        await interaction.response.edit_message(
+            embed=criar_embed_setup(config, self.selected_choice_id),
+            view=self,
+        )
+
+    @ui.button(label="✏️ Editar textos e cor", style=discord.ButtonStyle.secondary, row=1)
+    async def editar_textos(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        await interaction.response.send_modal(
+            TicketPanelTextModal(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                self.selected_choice_id,
+                config,
+                interaction.message,
             )
         )
+
+    @ui.button(label="➕ Adicionar opção", style=discord.ButtonStyle.success, row=1)
+    async def adicionar_opcao(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        if len(config.choices) >= MAX_TICKET_CHOICES:
+            return await interaction.response.send_message(
+                f"O Discord permite no máximo {MAX_TICKET_CHOICES} opções.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            "Selecione o emoji da nova opção:",
+            view=TicketChoiceEmojiView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                self.selected_choice_id,
+                interaction.message,
+            ),
+            ephemeral=True,
+        )
+
+    @ui.button(label="✏️ Editar opção", style=discord.ButtonStyle.primary, row=2)
+    async def editar_opcao(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        choice = next(
+            (item for item in config.choices if item.id == self.selected_choice_id),
+            None,
+        )
+        if choice is None:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida primeiro.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            "Selecione o emoji da opção:",
+            view=TicketChoiceEmojiView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                choice.id,
+                interaction.message,
+                choice,
+            ),
+            ephemeral=True,
+        )
+
+    @ui.button(label="🗑️ Remover opção", style=discord.ButtonStyle.danger, row=2)
+    async def remover_opcao(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        choice = next(
+            (item for item in config.choices if item.id == self.selected_choice_id),
+            None,
+        )
+        if choice is None:
+            return await interaction.response.send_message(
+                "Selecione uma opção válida primeiro.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message(
+            f"Confirma remover **{choice.label}**? Esta ação não pode ser desfeita.",
+            view=ConfirmarRemocaoOpcaoView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                choice.id,
+                interaction.message,
+            ),
+            ephemeral=True,
+        )
+
+    @ui.button(
+        label="📢 Publicar / atualizar painel",
+        style=discord.ButtonStyle.success,
+        row=3,
+    )
+    async def publicar_painel(self, interaction: discord.Interaction, button: ui.Button):
+        if not await self._authorize(interaction):
+            return
+        if interaction.channel is None:
+            return await interaction.response.send_message(
+                "Não foi possível identificar o canal para publicar o painel.",
+                ephemeral=True,
+            )
+        await interaction.response.defer(ephemeral=True)
+        config = self.store.get_config(self.guild_id)
+        try:
+            result = await publicar_painel_tickets(
+                interaction.channel,
+                self.guild_id,
+                config,
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "O bot não tem permissão para publicar neste canal.",
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            logger.exception("Failed to publish ticket panel in channel %s", self.channel_id)
+            return await interaction.followup.send(
+                "O Discord não conseguiu publicar o painel. Tente novamente.",
+                ephemeral=True,
+            )
+        except sqlite3.Error:
+            logger.exception(
+                "Could not save published ticket panel in channel %s",
+                self.channel_id,
+            )
+            return await interaction.followup.send(
+                "O painel foi enviado, mas não foi possível registrar sua localização. "
+                "Tente novamente para atualizar o painel.",
+                ephemeral=True,
+            )
+        message = result.message
+        action = "Mensagem editada" if result.edited else "Painel publicado"
+        await interaction.followup.send(
+            f"✅ {action} em <#{message.channel.id}>: "
+            f"[abrir mensagem]({message.jump_url})",
+            ephemeral=True,
+        )
+
+    @ui.button(
+        label="⚙️ Configurar servidor",
+        style=discord.ButtonStyle.secondary,
+        row=4,
+    )
+    async def configurar_servidor(
+        self,
+        interaction: discord.Interaction,
+        button: ui.Button,
+    ):
+        if not await self._authorize(interaction):
+            return
+        config = self.store.get_config(self.guild_id)
+        await interaction.response.send_message(
+            embed=criar_embed_config_servidor(config),
+            view=TicketGuildSettingsView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                interaction.guild.roles if interaction.guild else (),
+            ),
+            ephemeral=True,
+        )
+
+
+def _guild_config_value(value: int | None, mention_format: str) -> str:
+    return mention_format.format(value=value) if value else "Não configurado"
+
+
+def criar_embed_config_servidor(
+    config: TicketPanelConfig,
+    role_page: int = 0,
+    role_page_count: int = 1,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title="⚙️ Configurações de tickets deste servidor",
+        description=(
+            "Selecione cargos e canais abaixo. As alterações são salvas "
+            "automaticamente. Selecione **Mais cargos ▶** ou **◀ Cargos "
+            "anteriores** no menu de cargos para navegar pela lista completa. "
+            "Cargos gerenciados e @everyone não podem ser usados."
+        ),
+        color=discord.Color(config.color),
+    )
+    embed.add_field(
+        name="Cargo da equipe",
+        value=_guild_config_value(config.staff_role_id, "<@&{value}>"),
+        inline=True,
+    )
+    embed.add_field(
+        name="Página de cargos",
+        value=f"{role_page + 1}/{role_page_count}",
+        inline=True,
+    )
+    embed.add_field(
+        name="Categoria de tickets",
+        value=_guild_config_value(config.ticket_category_id, "<#{value}>"),
+        inline=True,
+    )
+    embed.add_field(
+        name="Canal de logs",
+        value=_guild_config_value(config.logs_channel_id, "<#{value}>"),
+        inline=True,
+    )
+    embed.add_field(
+        name="Categoria de arquivados",
+        value=_guild_config_value(config.archive_category_id, "<#{value}>"),
+        inline=True,
+    )
+    embed.add_field(
+        name="Canal de avaliações",
+        value=_guild_config_value(config.ratings_channel_id, "<#{value}>"),
+        inline=True,
+    )
+    embed.add_field(
+        name="Tickets simultâneos por usuário",
+        value=str(config.max_open_tickets),
+        inline=True,
+    )
+    return embed
+
+
+class TicketGuildSettingsView(ui.View):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        roles: tuple[discord.Role, ...] | list[discord.Role] = (),
+        role_page: int | None = None,
+    ):
+        super().__init__(timeout=900)
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.roles = tuple(
+            role
+            for role in roles
+            if not role.is_default() and not role.managed
+        )
+        config = store.get_config(guild_id)
+        if role_page is None:
+            selected_role_index = next(
+                (
+                    index
+                    for index, role in enumerate(self.roles)
+                    if role.id == config.staff_role_id
+                ),
+                0,
+            )
+            role_page = selected_role_index // TICKET_ROLE_PAGE_SIZE
+        self.role_page = max(
+            0,
+            min(role_page, (len(self.roles) - 1) // TICKET_ROLE_PAGE_SIZE),
+        )
+        self.add_item(TicketSettingsRoleSelect(self))
+        self.add_item(
+            TicketSettingsChannelSelect(
+                self,
+                "ticket_category_id",
+                "Categoria onde tickets novos serão criados",
+                [discord.ChannelType.category],
+                1,
+            )
+        )
+        self.add_item(
+            TicketSettingsChannelSelect(
+                self,
+                "logs_channel_id",
+                "Canal para logs de tickets",
+                [discord.ChannelType.text],
+                2,
+                min_values=1,
+            )
+        )
+        self.add_item(
+            TicketSettingsChannelSelect(
+                self,
+                "archive_category_id",
+                "Categoria para tickets arquivados",
+                [discord.ChannelType.category],
+                3,
+                min_values=1,
+            )
+        )
+        self.add_item(
+            TicketSettingsChannelSelect(
+                self,
+                "ratings_channel_id",
+                "Canal para avaliações",
+                [discord.ChannelType.text],
+                4,
+            )
+        )
+
+    async def change_role_page(
+        self,
+        interaction: discord.Interaction,
+        role_page: int,
+    ):
+        if not setup_interaction_authorized(
+            interaction,
+            self.guild_id,
+            self.owner_id,
+        ):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        updated_view = TicketGuildSettingsView(
+            self.store,
+            self.guild_id,
+            self.owner_id,
+            self.roles,
+            role_page,
+        )
+        await interaction.response.edit_message(
+            embed=criar_embed_config_servidor(
+                self.store.get_config(self.guild_id),
+                role_page=updated_view.role_page,
+                role_page_count=max(
+                    1,
+                    (len(self.roles) + TICKET_ROLE_PAGE_SIZE - 1)
+                    // TICKET_ROLE_PAGE_SIZE,
+                ),
+            ),
+            view=updated_view,
+        )
+
+    async def save_selection(
+        self,
+        interaction: discord.Interaction,
+        setting: str,
+        selected_id: int | None,
+    ):
+        if not setup_interaction_authorized(
+            interaction,
+            self.guild_id,
+            self.owner_id,
+        ):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        config = self.store.get_config(self.guild_id)
+        values = {
+            "staff_role_id": config.staff_role_id,
+            "ticket_category_id": config.ticket_category_id,
+            "ratings_channel_id": config.ratings_channel_id,
+            "logs_channel_id": config.logs_channel_id,
+            "archive_category_id": config.archive_category_id,
+        }
+        values[setting] = selected_id
+        try:
+            config = self.store.update_guild_settings(
+                self.guild_id,
+                **values,
+            )
+        except sqlite3.Error:
+            logger.exception(
+                "Could not save ticket settings for guild %s",
+                self.guild_id,
+            )
+            return await interaction.response.send_message(
+                "Não foi possível salvar a configuração. Tente novamente.",
+                ephemeral=True,
+            )
+        await interaction.response.edit_message(
+            embed=criar_embed_config_servidor(
+                config,
+                role_page=self.role_page,
+                role_page_count=max(
+                    1,
+                    (len(self.roles) + TICKET_ROLE_PAGE_SIZE - 1)
+                    // TICKET_ROLE_PAGE_SIZE,
+                ),
+            ),
+            view=TicketGuildSettingsView(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                (
+                    interaction.guild.roles
+                    if getattr(interaction, "guild", None)
+                    else self.roles
+                ),
+                self.role_page,
+            ),
+        )
+        if setting == "staff_role_id":
+            try:
+                failed_channels = await bot.refresh_ticket_staff_access(
+                    self.guild_id,
+                    config,
+                )
+            except (discord.Forbidden, discord.HTTPException, sqlite3.Error):
+                logger.exception(
+                    "Could not refresh staff access for guild %s",
+                    self.guild_id,
+                )
+                await interaction.followup.send(
+                    "Cargo salvo, mas não foi possível atualizar o acesso dos "
+                    "tickets existentes. Verifique as permissões do bot e os logs.",
+                    ephemeral=True,
+                )
+                failed_channels = []
+            if failed_channels:
+                await interaction.followup.send(
+                    "Cargo salvo, mas não foi possível atualizar o acesso de "
+                    f"{len(failed_channels)} ticket(s). Verifique as permissões do bot.",
+                    ephemeral=True,
+                )
+        if setting == "logs_channel_id" and selected_id is not None:
+            pending_events = await bot.flush_ticket_logs(self.guild_id)
+            if pending_events:
+                await interaction.followup.send(
+                    f"Canal salvo; ainda há {pending_events} evento(s) de log "
+                    "pendente(s). Verifique se o bot pode enviar mensagens e embeds.",
+                    ephemeral=True,
+                )
+
+
+class TicketSettingsRoleSelect(ui.Select):
+    def __init__(self, view: TicketGuildSettingsView):
+        config = view.store.get_config(view.guild_id)
+        first_role = view.role_page * TICKET_ROLE_PAGE_SIZE
+        page_roles = view.roles[
+            first_role:first_role + TICKET_ROLE_PAGE_SIZE
+        ]
+        options = [
+            discord.SelectOption(
+                label=role.name[:100],
+                value=str(role.id),
+                description=f"ID: {role.id}",
+                default=role.id == config.staff_role_id,
+            )
+            for role in page_roles
+        ]
+        if view.role_page > 0:
+            options.append(
+                discord.SelectOption(
+                    label="◀ Cargos anteriores",
+                    value="__previous__",
+                )
+            )
+        if first_role + TICKET_ROLE_PAGE_SIZE < len(view.roles):
+            options.append(
+                discord.SelectOption(
+                    label="Mais cargos ▶",
+                    value="__next__",
+                )
+            )
+        if not options:
+            options.append(
+                discord.SelectOption(
+                    label="Nenhum cargo disponível",
+                    value="none",
+                )
+            )
+        super().__init__(
+            placeholder="Cargo da equipe que atende tickets",
+            min_values=1,
+            max_values=1,
+            row=0,
+            options=options,
+            disabled=not page_roles,
+        )
+        self.settings_view = view
+
+    async def callback(self, interaction: discord.Interaction):
+        if not self.values:
+            return await interaction.response.send_message(
+                "Selecione um cargo disponível.",
+                ephemeral=True,
+            )
+        if self.values[0] == "__previous__":
+            return await self.settings_view.change_role_page(
+                interaction,
+                self.settings_view.role_page - 1,
+            )
+        if self.values[0] == "__next__":
+            return await self.settings_view.change_role_page(
+                interaction,
+                self.settings_view.role_page + 1,
+            )
+        try:
+            role_id = int(self.values[0])
+        except ValueError:
+            return await interaction.response.send_message(
+                "A seleção de cargo é inválida.",
+                ephemeral=True,
+            )
+        if not any(role.id == role_id for role in self.settings_view.roles):
+            return await interaction.response.send_message(
+                "Esse cargo não está mais disponível. Atualize o `/setup` e tente novamente.",
+                ephemeral=True,
+            )
+        await self.settings_view.save_selection(
+            interaction,
+            "staff_role_id",
+            role_id,
+        )
+
+
+class TicketSettingsChannelSelect(ui.ChannelSelect):
+    def __init__(
+        self,
+        view: TicketGuildSettingsView,
+        setting: str,
+        placeholder: str,
+        channel_types: list[discord.ChannelType],
+        row: int,
+        min_values: int = 0,
+    ):
+        super().__init__(
+            placeholder=placeholder,
+            channel_types=channel_types,
+            min_values=min_values,
+            max_values=1,
+            row=row,
+        )
+        self.settings_view = view
+        self.setting = setting
+
+    async def callback(self, interaction: discord.Interaction):
+        channel_id = self.values[0].id if self.values else None
+        await self.settings_view.save_selection(
+            interaction,
+            self.setting,
+            channel_id,
+        )
+
+
+class TicketPanelTextModal(ui.Modal, title="Editar textos e cor do painel"):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        config: TicketPanelConfig,
+        dashboard_message: discord.Message,
+    ):
+        super().__init__()
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.selected_choice_id = selected_choice_id
+        self.dashboard_message = dashboard_message
+        self.title_input = ui.TextInput(
+            label="Título do painel",
+            default=config.title,
+            max_length=256,
+        )
+        self.description_input = ui.TextInput(
+            label="Texto de apresentação",
+            default=config.description,
+            style=discord.TextStyle.paragraph,
+            max_length=4000,
+        )
+        self.color_input = ui.TextInput(
+            label="Cor do embed (hex)",
+            placeholder="#5865F2",
+            default=f"#{config.color:06X}",
+            min_length=6,
+            max_length=7,
+        )
+        self.ticket_limit_input = ui.TextInput(
+            label="Tickets abertos por usuário (1–25)",
+            default=str(config.max_open_tickets),
+            min_length=1,
+            max_length=2,
+        )
+        self.add_item(self.title_input)
+        self.add_item(self.description_input)
+        self.add_item(self.color_input)
+        self.add_item(self.ticket_limit_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        try:
+            ticket_limit = int(self.ticket_limit_input.value)
+        except ValueError:
+            return await interaction.response.send_message(
+                "Informe o limite de tickets como um número inteiro entre 1 e 25.",
+                ephemeral=True,
+            )
+        try:
+            config = self.store.update_panel_text(
+                self.guild_id,
+                self.title_input.value,
+                self.description_input.value,
+                self.color_input.value,
+                ticket_limit,
+            )
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+        except sqlite3.Error:
+            logger.exception(
+                "Could not save ticket panel text for guild %s",
+                self.guild_id,
+            )
+            return await interaction.response.send_message(
+                "Não foi possível salvar as alterações. Tente novamente.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            failed_channels = await bot.refresh_ticket_panels(self.guild_id, config)
+            await self.dashboard_message.edit(
+                embed=criar_embed_setup(config, self.selected_choice_id),
+                view=TicketSetupView(
+                    self.guild_id,
+                    self.owner_id,
+                    self.dashboard_message.channel.id,
+                    self.store,
+                    config,
+                    self.selected_choice_id,
+                ),
+            )
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException, sqlite3.Error):
+            logger.exception(
+                "Ticket panel settings saved but the setup UI could not be refreshed "
+                "for guild %s",
+                self.guild_id,
+            )
+            return await interaction.followup.send(
+                "As alterações foram salvas, mas não foi possível atualizar a "
+                "interface ou os painéis existentes. Execute `/setup` novamente "
+                "e verifique as permissões do bot.",
+                ephemeral=True,
+            )
+        await interaction.followup.send(
+            mensagem_atualizacao_paineis(
+                "✅ Textos e cor do painel salvos.",
+                failed_channels,
+                self.guild_id,
+                self.store,
+            ),
+            ephemeral=True,
+        )
+
+
+class TicketChoiceModal(ui.Modal):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        dashboard_message: discord.Message,
+        choice: TicketChoice | None = None,
+        selected_emoji: str | None = None,
+    ):
+        super().__init__(title="Editar opção de ticket" if choice else "Adicionar opção")
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.selected_choice_id = selected_choice_id
+        self.dashboard_message = dashboard_message
+        self.choice_id = choice.id if choice else None
+        label = self._strip_leading_emoji(choice.label) if choice else None
+        if selected_emoji is None:
+            selected_emoji = self._preferred_emoji(choice)
+        self.emoji = None if selected_emoji == "__none__" else selected_emoji
+        self.existing_prompt = choice.prompt if choice else DEFAULT_NEW_TICKET_PROMPT
+        self.label_input = ui.TextInput(
+            label="Nome da opção (sem emoji)",
+            default=label,
+            max_length=100,
+        )
+        self.description_input = ui.TextInput(
+            label="Descrição curta (opcional)",
+            default=choice.description if choice and choice.description else None,
+            required=False,
+            max_length=100,
+        )
+        self.add_item(self.label_input)
+        self.add_item(self.description_input)
+
+    @staticmethod
+    def _leading_emoji(label: str) -> str | None:
+        for emoji, _ in sorted(
+            (item for item in EMOJI_CHOICES if item[0] != "__none__"),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        ):
+            if label.startswith(emoji):
+                return emoji
+        return None
+
+    @classmethod
+    def _strip_leading_emoji(cls, label: str) -> str:
+        emoji = cls._leading_emoji(label)
+        return label[len(emoji):].lstrip() if emoji else label
+
+    @classmethod
+    def _preferred_emoji(cls, choice: TicketChoice | None) -> str:
+        if choice is None:
+            return "🎫"
+        available_emojis = {value for value, _ in EMOJI_CHOICES}
+        if choice.emoji in available_emojis:
+            return choice.emoji
+        return cls._leading_emoji(choice.label) or "__none__"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        try:
+            if self.choice_id is None:
+                config = self.store.add_choice(
+                    self.guild_id,
+                    self.label_input.value,
+                    self.description_input.value,
+                    DEFAULT_NEW_TICKET_PROMPT,
+                    self.emoji,
+                )
+                selected_choice_id = config.choices[-1].id
+                message = "✅ Opção adicionada."
+            else:
+                config = self.store.update_choice(
+                    self.guild_id,
+                    self.choice_id,
+                    self.label_input.value,
+                    self.description_input.value,
+                    self.existing_prompt,
+                    self.emoji,
+                )
+                selected_choice_id = self.choice_id
+                message = "✅ Opção atualizada."
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+        except sqlite3.Error:
+            logger.exception(
+                "Could not save ticket choice for guild %s",
+                self.guild_id,
+            )
+            return await interaction.response.send_message(
+                "Não foi possível salvar a opção. Tente novamente.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            failed_channels = await bot.refresh_ticket_panels(self.guild_id, config)
+            await self.dashboard_message.edit(
+                embed=criar_embed_setup(config, selected_choice_id),
+                view=TicketSetupView(
+                    self.guild_id,
+                    self.owner_id,
+                    self.dashboard_message.channel.id,
+                    self.store,
+                    config,
+                    selected_choice_id,
+                ),
+            )
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException, sqlite3.Error):
+            logger.exception(
+                "Ticket choice saved but the setup UI could not be refreshed "
+                "for guild %s",
+                self.guild_id,
+            )
+            return await interaction.followup.send(
+                "A opção foi salva, mas não foi possível atualizar a interface "
+                "ou os painéis existentes. Execute `/setup` novamente e verifique "
+                "as permissões do bot.",
+                ephemeral=True,
+            )
+        await interaction.followup.send(
+            mensagem_atualizacao_paineis(
+                message,
+                failed_channels,
+                self.guild_id,
+                self.store,
+            ),
+            ephemeral=True,
+        )
+
+
+class TicketChoiceEmojiSelect(ui.Select):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        dashboard_message: discord.Message,
+        choice: TicketChoice | None,
+    ):
+        selected_emoji = TicketChoiceModal._preferred_emoji(choice)
+        super().__init__(
+            placeholder="Selecione o emoji desta opção",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=emoji_label,
+                    value=emoji_value,
+                    emoji=emoji_value if emoji_value != "__none__" else None,
+                    default=emoji_value == selected_emoji,
+                )
+                for emoji_value, emoji_label in EMOJI_CHOICES
+            ],
+        )
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.selected_choice_id = selected_choice_id
+        self.dashboard_message = dashboard_message
+        self.choice = choice
+
+    async def callback(self, interaction: discord.Interaction):
+        if not setup_interaction_authorized(
+            interaction,
+            self.guild_id,
+            self.owner_id,
+        ):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        await interaction.response.send_modal(
+            TicketChoiceModal(
+                self.store,
+                self.guild_id,
+                self.owner_id,
+                self.selected_choice_id,
+                self.dashboard_message,
+                self.choice,
+                self.values[0],
+            )
+        )
+
+
+class TicketChoiceEmojiView(ui.View):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        selected_choice_id: str | None,
+        dashboard_message: discord.Message,
+        choice: TicketChoice | None = None,
+    ):
+        super().__init__(timeout=180)
+        self.add_item(
+            TicketChoiceEmojiSelect(
+                store,
+                guild_id,
+                owner_id,
+                selected_choice_id,
+                dashboard_message,
+                choice,
+            )
+        )
+
+
+class ConfirmarRemocaoOpcaoView(ui.View):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        guild_id: int,
+        owner_id: int,
+        choice_id: str,
+        dashboard_message: discord.Message,
+    ):
+        super().__init__(timeout=60)
+        self.store = store
+        self.guild_id = guild_id
+        self.owner_id = owner_id
+        self.choice_id = choice_id
+        self.dashboard_message = dashboard_message
+
+    @ui.button(label="Confirmar remoção", style=discord.ButtonStyle.danger)
+    async def confirmar(self, interaction: discord.Interaction, button: ui.Button):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        try:
+            config = self.store.remove_choice(self.guild_id, self.choice_id)
+        except ValueError as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        failed_channels = await bot.refresh_ticket_panels(self.guild_id, config)
+        await self.dashboard_message.edit(
+            embed=criar_embed_setup(config),
+            view=TicketSetupView(
+                self.guild_id,
+                self.owner_id,
+                self.dashboard_message.channel.id,
+                self.store,
+                config,
+            ),
+        )
+        await interaction.followup.send(
+            mensagem_atualizacao_paineis(
+                "✅ Opção removida.",
+                failed_channels,
+                self.guild_id,
+                self.store,
+            ),
+            ephemeral=True,
+        )
+        self.stop()
+
+    @ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: ui.Button):
+        if not setup_interaction_authorized(interaction, self.guild_id, self.owner_id):
+            return await interaction.response.send_message(
+                "Somente o administrador que iniciou esta configuração pode alterá-la.",
+                ephemeral=True,
+            )
+        await interaction.response.edit_message(
+            content="Remoção cancelada.",
+            view=None,
+        )
+        self.stop()
 
 
 @bot.event
@@ -405,41 +2489,77 @@ async def on_ready():
     await bot.restore_open_ticket_views()
 
 
-def criar_embed_painel_tickets() -> discord.Embed:
-    return discord.Embed(
-        title="🎧 Central de Suporte e Atendimento",
-        description=(
-            "Precisa de ajuda ou quer falar com a nossa equipe?\n"
-            "Selecione uma das opções no menu abaixo para abrir um **ticket privado**:\n\n"
-            "🚨 **Denúncia:** Reporte comportamentos inadequados com sigilo.\n"
-            "🛠️ **Outro Motivo / Suporte:** Tire dúvidas ou solicite auxílio geral."
-        ),
-        color=discord.Color.blurple(),
-    )
-
-
-async def enviar_painel_tickets(interaction: discord.Interaction):
-    embed = criar_embed_painel_tickets()
-    await interaction.channel.send(embed=embed, view=PainelTicketView())
-    await interaction.response.send_message("✅ Painel enviado!", ephemeral=True)
-
-
 @bot.tree.command(
     name="setup",
-    description="Configura o canal atual com o painel de abertura de tickets",
+    description="Abre a interface para configurar o painel de tickets",
 )
 @discord.app_commands.checks.has_permissions(administrator=True)
 async def setup(interaction: discord.Interaction):
-    await enviar_painel_tickets(interaction)
+    if interaction.guild_id is None or interaction.channel is None:
+        return await interaction.response.send_message(
+            "O setup só pode ser usado em um canal do servidor.",
+            ephemeral=True,
+        )
+    config = bot.ticket_store.get_config(interaction.guild_id)
+    await interaction.response.send_message(
+        embed=criar_embed_setup(config),
+        view=TicketSetupView(
+            interaction.guild_id,
+            interaction.user.id,
+            interaction.channel.id,
+            bot.ticket_store,
+            config,
+        ),
+    )
 
 
 @bot.tree.command(
     name="painel_tickets",
-    description="Envia o painel de criação de tickets no canal atual",
+    description="Publica ou atualiza o painel configurado no canal atual",
 )
 @discord.app_commands.checks.has_permissions(administrator=True)
 async def painel_tickets(interaction: discord.Interaction):
-    await enviar_painel_tickets(interaction)
+    if interaction.guild_id is None or interaction.channel is None:
+        return await interaction.response.send_message(
+            "Este comando só pode ser usado em um canal do servidor.",
+            ephemeral=True,
+        )
+    await interaction.response.defer(ephemeral=True)
+    config = bot.ticket_store.get_config(interaction.guild_id)
+    try:
+        result = await publicar_painel_tickets(
+            interaction.channel,
+            interaction.guild_id,
+            config,
+        )
+    except discord.Forbidden:
+        return await interaction.followup.send(
+            "O bot não tem permissão para publicar neste canal.",
+            ephemeral=True,
+        )
+    except discord.HTTPException:
+        logger.exception("Failed to publish ticket panel in channel %s", interaction.channel.id)
+        return await interaction.followup.send(
+            "O Discord não conseguiu publicar o painel. Tente novamente.",
+            ephemeral=True,
+        )
+    except sqlite3.Error:
+        logger.exception(
+            "Could not save published ticket panel in channel %s",
+            interaction.channel.id,
+        )
+        return await interaction.followup.send(
+            "O painel foi enviado, mas não foi possível registrar sua localização. "
+            "Tente novamente para atualizar o painel.",
+            ephemeral=True,
+        )
+    message = result.message
+    action = "Mensagem editada" if result.edited else "Painel publicado"
+    await interaction.followup.send(
+        f"✅ {action} em <#{message.channel.id}>: "
+        f"[abrir mensagem]({message.jump_url})",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="ping", description="Exibe a latência atual do bot")
@@ -451,11 +2571,22 @@ async def ping(interaction: discord.Interaction):
     )
 
 
-@bot.command(name="setup", help="Publica o painel de abertura de tickets neste canal.")
+@bot.command(name="setup", help="Abre a interface para configurar os tickets.")
 @commands.has_permissions(administrator=True)
 async def setup_prefix(ctx: commands.Context):
-    await ctx.send(embed=criar_embed_painel_tickets(), view=PainelTicketView())
-    await ctx.send("✅ Painel de tickets publicado!")
+    if ctx.guild is None:
+        return
+    config = bot.ticket_store.get_config(ctx.guild.id)
+    await ctx.send(
+        embed=criar_embed_setup(config),
+        view=TicketSetupView(
+            ctx.guild.id,
+            ctx.author.id,
+            ctx.channel.id,
+            bot.ticket_store,
+            config,
+        ),
+    )
 
 
 @bot.command(name="ping", help="Exibe a latência atual do bot.")
@@ -478,7 +2609,7 @@ async def ajuda(ctx: commands.Context):
     embed.add_field(
         name="Comandos de prefixo",
         value=(
-            "`!setup` — publica o painel de tickets (administradores).\n"
+            "`!setup` — abre o editor de tickets (administradores).\n"
             "`!ping` — mostra a latência do bot.\n"
             "`!ajuda`, `!help`, `!commands` ou `!comandos` — exibe esta ajuda."
         ),
@@ -487,8 +2618,8 @@ async def ajuda(ctx: commands.Context):
     embed.add_field(
         name="Comandos slash",
         value=(
-            "`/setup` — publica o painel de tickets (administradores).\n"
-            "`/painel_tickets` — alternativa compatível ao `/setup`.\n"
+            "`/setup` — abre o editor de tickets (administradores).\n"
+            "`/painel_tickets` — publica ou atualiza o painel configurado.\n"
             "`/ping` — mostra a latência do bot."
         ),
         inline=False,
@@ -497,7 +2628,8 @@ async def ajuda(ctx: commands.Context):
         name="No painel e nos tickets",
         value=(
             "Abra um ticket de denúncia ou suporte, use **Assumir Ticket** e "
-            "**Fechar Ticket**, e avalie o atendimento opcionalmente por DM."
+            "**Fechar Ticket** (com resumo obrigatório), reabra tickets "
+            "arquivados e avalie o atendimento opcionalmente por DM."
         ),
         inline=False,
     )
