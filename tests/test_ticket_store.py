@@ -29,6 +29,146 @@ class TicketConfigStoreTests(unittest.TestCase):
         self.assertEqual(saved.description, "Fale com a equipe.")
         self.assertNotEqual(saved.title, self.store.get_config(2).title)
 
+    def test_server_ticket_settings_are_independent_and_persistent(self):
+        configured = self.store.update_guild_settings(
+            1,
+            staff_role_id=11,
+            ticket_category_id=12,
+            ratings_channel_id=13,
+            logs_channel_id=14,
+            archive_category_id=15,
+        )
+        self.store.update_guild_settings(
+            2,
+            staff_role_id=21,
+            ticket_category_id=None,
+            ratings_channel_id=None,
+            logs_channel_id=24,
+            archive_category_id=None,
+        )
+
+        reopened_store = TicketConfigStore(self.store.path)
+
+        self.assertEqual(configured.staff_role_id, 11)
+        self.assertEqual(reopened_store.get_config(1).logs_channel_id, 14)
+        self.assertEqual(reopened_store.get_config(2).staff_role_id, 21)
+        self.assertIsNone(reopened_store.get_config(2).ticket_category_id)
+
+    def test_legacy_environment_values_are_imported_once_per_guild(self):
+        config = self.store.initialize_legacy_settings(1, 11, 12, 13)
+        self.assertEqual(config.staff_role_id, 11)
+        self.assertEqual(config.ratings_channel_id, 12)
+
+        config = self.store.update_guild_settings(
+            1,
+            staff_role_id=21,
+            ticket_category_id=None,
+            ratings_channel_id=None,
+            logs_channel_id=24,
+            archive_category_id=25,
+        )
+        config = self.store.initialize_legacy_settings(1, 11, 12, 13)
+
+        self.assertEqual(config.staff_role_id, 21)
+        self.assertIsNone(config.ratings_channel_id)
+
+    def test_ticket_limit_and_lifecycle_are_persisted(self):
+        self.store.update_panel_text(
+            1,
+            "Ajuda",
+            "Fale com a equipe.",
+            max_open_tickets=1,
+        )
+        ticket_id = self.store.create_ticket(1, 100, "Suporte", "Preciso de ajuda")
+        self.store.set_ticket_channel(ticket_id, 200)
+        opened = self.store.mark_ticket_open(ticket_id, 300)
+        self.assertEqual(opened.status, "open")
+
+        with self.assertRaisesRegex(ValueError, "limite"):
+            self.store.create_ticket(1, 100, "Outro", "Mais ajuda")
+
+        assigned = self.store.claim_ticket(200, 400)
+        self.assertEqual(assigned.assigned_staff_id, 400)
+        with self.assertRaisesRegex(ValueError, "50 caracteres"):
+            self.store.begin_close_ticket(200, 400, "Curto")
+
+        summary = "Atendimento concluído e a dúvida foi resolvida com sucesso."
+        closing = self.store.begin_close_ticket(200, 400, summary)
+        self.assertEqual(closing.status, "closing")
+        archived = self.store.finish_close_ticket(200)
+        self.assertEqual(archived.status, "archived")
+
+        competing_ticket = self.store.create_ticket(
+            1,
+            100,
+            "Outro",
+            "Outro assunto",
+        )
+        self.store.fail_ticket_creation(competing_ticket)
+        reopened = self.store.reopen_ticket(200, 400)
+        self.assertEqual(reopened.status, "open")
+        events = self.store.list_pending_ticket_events(1)
+        self.assertEqual(
+            [event.event_type for event in events],
+            ["opened", "assigned", "closed", "reopened"],
+        )
+        self.assertEqual(events[2].data["summary"], summary)
+
+    def test_incomplete_ticket_creation_is_released_after_restart(self):
+        ticket_id = self.store.create_ticket(1, 100, "Suporte", "Preciso de ajuda")
+        self.store.set_ticket_channel(ticket_id, 200)
+
+        self.assertEqual(self.store.fail_incomplete_ticket_creations(1), [200])
+        self.assertEqual(self.store.get_ticket(200).status, "failed")
+
+    def test_closing_failure_returns_ticket_to_open(self):
+        ticket_id = self.store.create_ticket(1, 100, "Suporte", "Preciso de ajuda")
+        self.store.set_ticket_channel(ticket_id, 200)
+        self.store.mark_ticket_open(ticket_id, 300)
+        summary = "Atendimento concluído e a dúvida foi resolvida com sucesso."
+        self.store.begin_close_ticket(200, 400, summary)
+        self.store.cancel_close_ticket(200)
+
+        self.assertEqual(self.store.get_ticket(200).status, "open")
+        self.assertEqual(
+            [event.event_type for event in self.store.list_pending_ticket_events(1)],
+            ["opened"],
+        )
+
+    def test_reopening_respects_per_user_open_ticket_limit(self):
+        self.store.update_panel_text(
+            1,
+            "Ajuda",
+            "Fale com a equipe.",
+            max_open_tickets=1,
+        )
+        first_id = self.store.create_ticket(1, 100, "Suporte", "Primeiro")
+        self.store.set_ticket_channel(first_id, 200)
+        self.store.mark_ticket_open(first_id, 300)
+        self.store.begin_close_ticket(
+            200,
+            400,
+            "Atendimento concluído com orientações claras para o solicitante.",
+        )
+        self.store.finish_close_ticket(200)
+        second_id = self.store.create_ticket(1, 100, "Outro", "Segundo")
+
+        with self.assertRaisesRegex(ValueError, "limite"):
+            self.store.reopen_ticket(200, 400)
+
+        self.assertEqual(self.store.get_ticket(200).status, "archived")
+        self.store.fail_ticket_creation(second_id)
+
+    def test_delivered_ticket_events_are_removed_from_retry_queue(self):
+        ticket_id = self.store.create_ticket(1, 100, "Suporte", "Preciso de ajuda")
+        self.store.set_ticket_channel(ticket_id, 200)
+        self.store.mark_ticket_open(ticket_id, 300)
+        event = self.store.list_pending_ticket_events(1)[0]
+
+        self.store.mark_ticket_event_delivered(event.event_id)
+
+        self.assertEqual(self.store.list_pending_ticket_events(1), [])
+
     def test_panel_color_accepts_hex_and_persists(self):
         config = self.store.update_panel_text(
             1,

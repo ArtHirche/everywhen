@@ -5,8 +5,9 @@
 ### `/setup`
 
 Abre a interface visual de configuração, disponível apenas para administradores.
-Nela, o administrador pode editar o título e o texto do painel, adicionar,
-editar ou remover opções e publicar/atualizar os painéis.
+Nela, o administrador pode editar os textos e a cor do painel, configurar
+cargos e canais deste servidor, definir o limite de tickets simultâneos,
+gerenciar opções e publicar/atualizar os painéis.
 
 ### `/painel_tickets`
 
@@ -36,12 +37,20 @@ equipe configurada.
 
 - **Assumir Ticket** — disponível para a equipe; identifica quem atenderá o
   ticket.
-- **Fechar Ticket** — disponível para a equipe; encerra o canal após cinco
-  segundos e envia ao usuário um convite opcional para avaliar o atendimento
-  por mensagem direta.
+- **Fechar Ticket** — disponível para a equipe; solicita um resumo obrigatório
+  de pelo menos 50 caracteres e arquiva o canal, preservando o histórico.
+- **Reabrir Ticket** — disponível para a equipe em um canal arquivado; restaura
+  o acesso do solicitante e move o canal de volta para a categoria ativa.
 
-Os controles dos tickets que ainda estiverem abertos são restaurados
-automaticamente quando o bot reinicia.
+O ticket é registrado no banco e seus controles são restaurados após reinício.
+Tickets abertos existentes no formato antigo também são importados
+automaticamente na primeira inicialização após a atualização.
+
+O canal de logs recebe eventos de abertura (solicitante e motivo), atribuição
+(atendente), fechamento (solicitante, atendente, responsável pelo fechamento e
+resumo) e reabertura. Se o canal de logs estiver temporariamente indisponível,
+os eventos ficam pendentes no banco e são reenviados quando o bot recuperar o
+acesso.
 
 ### Avaliação do atendimento
 
@@ -63,15 +72,22 @@ Na interface, o administrador pode:
 
 - editar o título, o texto de apresentação e a cor do embed do painel
   (hexadecimal, como `#5865F2`);
+- configurar por servidor o cargo da equipe, as categorias de tickets novos e
+  arquivados, o canal de logs e o canal de avaliações;
+- navegar pelas páginas do menu para selecionar qualquer cargo disponível
+  (cargos gerenciados e `@everyone` não podem ser selecionados);
+- definir o limite de tickets simultâneos por usuário (padrão: 5);
 - adicionar e editar opções (nome sem emoji, descrição e emoji selecionado em
   um menu);
 - remover opções, com confirmação; pelo menos uma opção deve permanecer;
 - publicar ou atualizar o painel no canal atual.
 
 As configurações são salvas por servidor e os painéis publicados são
-atualizados quando as opções, textos ou cor mudam. O Discord permite até 25 opções
-por menu. Novas opções usam uma dica padrão no formulário de abertura; o emoji
-é configurado separadamente para padronizar o nome visível da opção.
+atualizados quando as opções, textos ou cor mudam. O Discord permite até 25
+opções por menu. Ao publicar ou editar, a confirmação informa o canal e inclui
+um link direto para a mensagem. Novas opções usam uma dica padrão no formulário
+de abertura; o emoji é configurado separadamente para padronizar o nome visível
+da opção.
 
 ### `!ping`
 

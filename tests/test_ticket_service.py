@@ -45,6 +45,21 @@ class TicketServiceTests(unittest.TestCase):
         self.assertTrue(overwrites[user].view_channel)
         self.assertTrue(overwrites[staff_role].view_channel)
 
+    def test_archived_ticket_hides_channel_from_requester(self):
+        guild = SimpleNamespace(default_role="default", me="bot")
+
+        overwrites = build_ticket_overwrites(
+            guild,
+            "usuario",
+            "staff",
+            archived=True,
+        )
+
+        self.assertFalse(overwrites["usuario"].view_channel)
+        self.assertFalse(overwrites["usuario"].send_messages)
+        self.assertTrue(overwrites["staff"].view_channel)
+        self.assertTrue(overwrites["bot"].view_channel)
+
     def test_parse_ticket_embed_for_restart_restores_ticket_state(self):
         embed = discord.Embed(title="🎫 Ticket de Atendimento — 🚨 Denúncia")
         embed.add_field(name="👤 Autor", value="<@!12345>")

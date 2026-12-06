@@ -4,12 +4,14 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterator
 
 
 MAX_TICKET_CHOICES = 25
+DEFAULT_MAX_OPEN_TICKETS = 5
+MIN_CLOSE_SUMMARY_CHARS = 50
 DEFAULT_PANEL_COLOR = 0x5865F2
 DEFAULT_PANEL_TITLE = "🎧 Central de Suporte e Atendimento"
 DEFAULT_PANEL_DESCRIPTION = (
@@ -36,6 +38,37 @@ class TicketPanelConfig:
     description: str
     choices: tuple[TicketChoice, ...]
     color: int = DEFAULT_PANEL_COLOR
+    staff_role_id: int | None = None
+    ticket_category_id: int | None = None
+    ratings_channel_id: int | None = None
+    logs_channel_id: int | None = None
+    archive_category_id: int | None = None
+    max_open_tickets: int = DEFAULT_MAX_OPEN_TICKETS
+
+
+@dataclass(frozen=True)
+class TicketRecord:
+    ticket_id: str
+    guild_id: int
+    channel_id: int | None
+    message_id: int | None
+    creator_id: int
+    ticket_type: str
+    reason: str
+    status: str
+    assigned_staff_id: int | None
+    closed_by_id: int | None
+    closing_summary: str | None
+
+
+@dataclass(frozen=True)
+class TicketEvent:
+    event_id: str
+    ticket_id: str
+    guild_id: int
+    event_type: str
+    actor_id: int
+    data: dict[str, str | int | None]
 
 
 DEFAULT_TICKET_CONFIG = TicketPanelConfig(
@@ -72,21 +105,40 @@ class TicketConfigStore:
                     title TEXT NOT NULL,
                     description TEXT NOT NULL,
                     choices_json TEXT NOT NULL,
-                    color INTEGER NOT NULL DEFAULT {DEFAULT_PANEL_COLOR}
+                    color INTEGER NOT NULL DEFAULT {DEFAULT_PANEL_COLOR},
+                    staff_role_id INTEGER,
+                    ticket_category_id INTEGER,
+                    ratings_channel_id INTEGER,
+                    logs_channel_id INTEGER,
+                    archive_category_id INTEGER,
+                    max_open_tickets INTEGER NOT NULL DEFAULT {DEFAULT_MAX_OPEN_TICKETS},
+                    settings_initialized INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
             columns = {
-                row[1]
-                for row in connection.execute(
+                row[1] for row in connection.execute(
                     "PRAGMA table_info(guild_ticket_config)"
                 )
             }
-            if "color" not in columns:
-                connection.execute(
-                    "ALTER TABLE guild_ticket_config "
-                    f"ADD COLUMN color INTEGER NOT NULL DEFAULT {DEFAULT_PANEL_COLOR}"
-                )
+            migrations = {
+                "color": f"INTEGER NOT NULL DEFAULT {DEFAULT_PANEL_COLOR}",
+                "staff_role_id": "INTEGER",
+                "ticket_category_id": "INTEGER",
+                "ratings_channel_id": "INTEGER",
+                "logs_channel_id": "INTEGER",
+                "archive_category_id": "INTEGER",
+                "max_open_tickets": (
+                    f"INTEGER NOT NULL DEFAULT {DEFAULT_MAX_OPEN_TICKETS}"
+                ),
+                "settings_initialized": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for name, definition in migrations.items():
+                if name not in columns:
+                    connection.execute(
+                        f"ALTER TABLE guild_ticket_config "
+                        f"ADD COLUMN {name} {definition}"
+                    )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ticket_panels (
@@ -94,6 +146,44 @@ class TicketConfigStore:
                     channel_id INTEGER NOT NULL,
                     message_id INTEGER NOT NULL,
                     PRIMARY KEY (guild_id, channel_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER UNIQUE,
+                    message_id INTEGER,
+                    creator_id INTEGER NOT NULL,
+                    ticket_type TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    assigned_staff_id INTEGER,
+                    closed_by_id INTEGER,
+                    closing_summary TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tickets_guild_creator_status "
+                "ON tickets (guild_id, creator_id, status)"
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ticket_events (
+                    event_id TEXT PRIMARY KEY,
+                    ticket_id TEXT NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    actor_id INTEGER NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    delivered_at TEXT,
+                    FOREIGN KEY(ticket_id) REFERENCES tickets(ticket_id)
                 )
                 """
             )
@@ -110,7 +200,11 @@ class TicketConfigStore:
     def get_config(self, guild_id: int) -> TicketPanelConfig:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT title, description, choices_json, color "
+                """
+                SELECT title, description, choices_json, color, staff_role_id,
+                    ticket_category_id, ratings_channel_id, logs_channel_id,
+                    archive_category_id, max_open_tickets
+                """
                 "FROM guild_ticket_config WHERE guild_id = ?",
                 (guild_id,),
             ).fetchone()
@@ -124,6 +218,12 @@ class TicketConfigStore:
             description=row[1],
             choices=choices,
             color=row[3],
+            staff_role_id=row[4],
+            ticket_category_id=row[5],
+            ratings_channel_id=row[6],
+            logs_channel_id=row[7],
+            archive_category_id=row[8],
+            max_open_tickets=row[9],
         )
 
     def update_panel_text(
@@ -132,6 +232,7 @@ class TicketConfigStore:
         title: str,
         description: str,
         color_hex: str | None = None,
+        max_open_tickets: int | None = None,
     ) -> TicketPanelConfig:
         title = title.strip()
         description = description.strip()
@@ -146,8 +247,75 @@ class TicketConfigStore:
             if color_hex is not None
             else config.color
         )
-        updated = TicketPanelConfig(title, description, config.choices, color)
+        limit = (
+            max_open_tickets
+            if max_open_tickets is not None
+            else config.max_open_tickets
+        )
+        self._validate_ticket_limit(limit)
+        updated = replace(
+            config,
+            title=title,
+            description=description,
+            color=color,
+            max_open_tickets=limit,
+        )
         self._save(guild_id, updated)
+        return updated
+
+    def initialize_legacy_settings(
+        self,
+        guild_id: int,
+        staff_role_id: int | None,
+        ratings_channel_id: int | None,
+        ticket_category_id: int | None,
+    ) -> TicketPanelConfig:
+        config = self.get_config(guild_id)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE guild_ticket_config SET
+                    staff_role_id = COALESCE(staff_role_id, ?),
+                    ratings_channel_id = COALESCE(ratings_channel_id, ?),
+                    ticket_category_id = COALESCE(ticket_category_id, ?),
+                    settings_initialized = 1
+                WHERE guild_id = ? AND settings_initialized = 0
+                """,
+                (
+                    staff_role_id,
+                    ratings_channel_id,
+                    ticket_category_id,
+                    guild_id,
+                ),
+            )
+        return self.get_config(guild_id)
+
+    def update_guild_settings(
+        self,
+        guild_id: int,
+        *,
+        staff_role_id: int | None,
+        ticket_category_id: int | None,
+        ratings_channel_id: int | None,
+        logs_channel_id: int | None,
+        archive_category_id: int | None,
+    ) -> TicketPanelConfig:
+        config = self.get_config(guild_id)
+        updated = replace(
+            config,
+            staff_role_id=staff_role_id,
+            ticket_category_id=ticket_category_id,
+            ratings_channel_id=ratings_channel_id,
+            logs_channel_id=logs_channel_id,
+            archive_category_id=archive_category_id,
+        )
+        self._save(guild_id, updated)
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE guild_ticket_config SET settings_initialized = 1 "
+                "WHERE guild_id = ?",
+                (guild_id,),
+            )
         return updated
 
     def add_choice(
@@ -172,12 +340,7 @@ class TicketConfigStore:
             )
         )
         self._ensure_unique_label(config.choices, choice.label)
-        updated = TicketPanelConfig(
-            config.title,
-            config.description,
-            (*config.choices, choice),
-            config.color,
-        )
+        updated = replace(config, choices=(*config.choices, choice))
         self._save(guild_id, updated)
         return updated
 
@@ -208,11 +371,12 @@ class TicketConfigStore:
             (item for item in config.choices if item.id != choice_id),
             choice.label,
         )
-        updated = TicketPanelConfig(
-            config.title,
-            config.description,
-            tuple(choice if item.id == choice_id else item for item in config.choices),
-            config.color,
+        updated = replace(
+            config,
+            choices=tuple(
+                choice if item.id == choice_id else item
+                for item in config.choices
+            ),
         )
         self._save(guild_id, updated)
         return updated
@@ -225,12 +389,7 @@ class TicketConfigStore:
         if not choices:
             raise ValueError("Mantenha pelo menos uma opção para abrir tickets.")
 
-        updated = TicketPanelConfig(
-            config.title,
-            config.description,
-            choices,
-            config.color,
-        )
+        updated = replace(config, choices=choices)
         self._save(guild_id, updated)
         return updated
 
@@ -271,6 +430,451 @@ class TicketConfigStore:
                 (guild_id, channel_id),
             )
 
+    def create_ticket(
+        self,
+        guild_id: int,
+        creator_id: int,
+        ticket_type: str,
+        reason: str,
+    ) -> str:
+        config = self.get_config(guild_id)
+        ticket_id = uuid.uuid4().hex
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            active_count = connection.execute(
+                """
+                SELECT COUNT(*) FROM tickets
+                WHERE guild_id = ? AND creator_id = ?
+                    AND status IN ('creating', 'open', 'closing')
+                """,
+                (guild_id, creator_id),
+            ).fetchone()[0]
+            if active_count >= config.max_open_tickets:
+                raise ValueError(
+                    "Você já atingiu o limite de tickets abertos "
+                    f"({config.max_open_tickets})."
+                )
+            connection.execute(
+                """
+                INSERT INTO tickets (
+                    ticket_id, guild_id, creator_id, ticket_type, reason, status
+                ) VALUES (?, ?, ?, ?, ?, 'creating')
+                """,
+                (ticket_id, guild_id, creator_id, ticket_type, reason),
+            )
+        return ticket_id
+
+    def set_ticket_channel(self, ticket_id: str, channel_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE tickets SET channel_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE ticket_id = ? AND status = 'creating'
+                """,
+                (channel_id, ticket_id),
+            )
+
+    def update_ticket_message(
+        self,
+        ticket_id: str,
+        message_id: int,
+    ) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE tickets SET message_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE ticket_id = ? AND status IN ('open', 'closing', 'archived')
+                """,
+                (message_id, ticket_id),
+            )
+            return self._get_ticket_by_id(connection, ticket_id)
+
+    def mark_ticket_missing(self, ticket_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE tickets SET status = 'missing',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE ticket_id = ? AND status IN ('open', 'closing', 'archived')
+                """,
+                (ticket_id,),
+            )
+
+    def fail_ticket_creation(self, ticket_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE tickets SET status = 'failed',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE ticket_id = ? AND status = 'creating'
+                """,
+                (ticket_id,),
+            )
+
+    def mark_ticket_open(
+        self,
+        ticket_id: str,
+        message_id: int,
+    ) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE tickets SET message_id = ?, status = 'open',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE ticket_id = ? AND status = 'creating'
+                """,
+                (message_id, ticket_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Não foi possível registrar o ticket como aberto.")
+            record = self._get_ticket_by_id(connection, ticket_id)
+            self._add_ticket_event(
+                connection,
+                record,
+                "opened",
+                record.creator_id,
+                {
+                    "channel_id": record.channel_id,
+                    "ticket_type": record.ticket_type,
+                    "reason": record.reason,
+                },
+            )
+            return record
+
+    def get_ticket(self, channel_id: int) -> TicketRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM tickets WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+        return self._ticket_from_row(row) if row else None
+
+    def get_restorable_tickets(self, guild_id: int) -> list[TicketRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM tickets
+                WHERE guild_id = ? AND status IN ('open', 'closing', 'archived')
+                    AND channel_id IS NOT NULL AND message_id IS NOT NULL
+                """,
+                (guild_id,),
+            ).fetchall()
+        return [self._ticket_from_row(row) for row in rows]
+
+    def import_existing_ticket(
+        self,
+        guild_id: int,
+        channel_id: int,
+        message_id: int,
+        creator_id: int,
+        ticket_type: str,
+        reason: str,
+        assigned_staff_id: int | None,
+    ) -> TicketRecord:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM tickets WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+            if row:
+                return self._ticket_from_row(row)
+            ticket_id = uuid.uuid4().hex
+            connection.execute(
+                """
+                INSERT INTO tickets (
+                    ticket_id, guild_id, channel_id, message_id, creator_id,
+                    ticket_type, reason, status, assigned_staff_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (
+                    ticket_id,
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    creator_id,
+                    ticket_type,
+                    reason,
+                    assigned_staff_id,
+                ),
+            )
+            return self._get_ticket_by_id(connection, ticket_id)
+
+    def fail_incomplete_ticket_creations(self, guild_id: int) -> list[int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT channel_id FROM tickets
+                WHERE guild_id = ? AND status = 'creating'
+                """,
+                (guild_id,),
+            ).fetchall()
+            connection.execute(
+                """
+                UPDATE tickets SET status = 'failed',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE guild_id = ? AND status = 'creating'
+                """,
+                (guild_id,),
+            )
+        return [row[0] for row in rows if row[0] is not None]
+
+    def claim_ticket(self, channel_id: int, staff_id: int) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE tickets SET assigned_staff_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE channel_id = ? AND status = 'open'
+                    AND assigned_staff_id IS NULL
+                """,
+                (staff_id, channel_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Este ticket já foi assumido ou não está aberto.")
+            record = self._get_ticket_by_channel(connection, channel_id)
+            self._add_ticket_event(
+                connection,
+                record,
+                "assigned",
+                staff_id,
+                {
+                    "channel_id": channel_id,
+                    "creator_id": record.creator_id,
+                    "staff_id": staff_id,
+                    "ticket_type": record.ticket_type,
+                },
+            )
+            return record
+
+    def begin_close_ticket(
+        self,
+        channel_id: int,
+        closer_id: int,
+        summary: str,
+    ) -> TicketRecord:
+        summary = summary.strip()
+        if len(summary) < MIN_CLOSE_SUMMARY_CHARS:
+            raise ValueError(
+                "O resumo deve ter pelo menos "
+                f"{MIN_CLOSE_SUMMARY_CHARS} caracteres."
+            )
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = self._get_ticket_by_channel(connection, channel_id)
+            if record.status != "open":
+                raise ValueError("Este ticket não está aberto.")
+            cursor = connection.execute(
+                """
+                UPDATE tickets SET status = 'closing', closed_by_id = ?,
+                    closing_summary = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE channel_id = ? AND status = 'open'
+                """,
+                (closer_id, summary, channel_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Este ticket já está sendo finalizado.")
+            return self._get_ticket_by_channel(connection, channel_id)
+
+    def finish_close_ticket(self, channel_id: int) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE tickets SET status = 'archived',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE channel_id = ? AND status = 'closing'
+                """,
+                (channel_id,),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("O ticket não está aguardando arquivamento.")
+            record = self._get_ticket_by_channel(connection, channel_id)
+            self._add_ticket_event(
+                connection,
+                record,
+                "closed",
+                record.closed_by_id or record.creator_id,
+                {
+                    "channel_id": channel_id,
+                    "creator_id": record.creator_id,
+                    "assigned_staff_id": record.assigned_staff_id,
+                    "closed_by_id": record.closed_by_id,
+                    "ticket_type": record.ticket_type,
+                    "reason": record.reason,
+                    "summary": record.closing_summary,
+                },
+            )
+            return record
+
+    def cancel_close_ticket(self, channel_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE tickets SET status = 'open', closed_by_id = NULL,
+                    closing_summary = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE channel_id = ? AND status = 'closing'
+                """,
+                (channel_id,),
+            )
+
+    def reopen_ticket(self, channel_id: int, actor_id: int) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = self._get_ticket_by_channel(connection, channel_id)
+            if record.status != "archived":
+                raise ValueError("Este ticket não está arquivado.")
+            config_row = connection.execute(
+                "SELECT max_open_tickets FROM guild_ticket_config WHERE guild_id = ?",
+                (record.guild_id,),
+            ).fetchone()
+            max_open_tickets = (
+                config_row[0] if config_row else DEFAULT_MAX_OPEN_TICKETS
+            )
+            active_count = connection.execute(
+                """
+                SELECT COUNT(*) FROM tickets
+                WHERE guild_id = ? AND creator_id = ?
+                    AND status IN ('creating', 'open', 'closing')
+                """,
+                (record.guild_id, record.creator_id),
+            ).fetchone()[0]
+            if active_count >= max_open_tickets:
+                raise ValueError(
+                    "O solicitante já atingiu o limite de tickets abertos."
+                )
+            connection.execute(
+                """
+                UPDATE tickets SET status = 'open', assigned_staff_id = NULL,
+                    closed_by_id = NULL, closing_summary = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE channel_id = ? AND status = 'archived'
+                """,
+                (channel_id,),
+            )
+            record = self._get_ticket_by_channel(connection, channel_id)
+            self._add_ticket_event(
+                connection,
+                record,
+                "reopened",
+                actor_id,
+                {
+                    "channel_id": channel_id,
+                    "creator_id": record.creator_id,
+                    "ticket_type": record.ticket_type,
+                    "actor_id": actor_id,
+                },
+            )
+            return record
+
+    def list_pending_ticket_events(self, guild_id: int) -> list[TicketEvent]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT event_id, ticket_id, guild_id, event_type, actor_id,
+                    data_json
+                FROM ticket_events
+                WHERE guild_id = ? AND delivered_at IS NULL
+                ORDER BY rowid
+                """,
+                (guild_id,),
+            ).fetchall()
+        return [
+            TicketEvent(
+                event_id=row[0],
+                ticket_id=row[1],
+                guild_id=row[2],
+                event_type=row[3],
+                actor_id=row[4],
+                data=json.loads(row[5]),
+            )
+            for row in rows
+        ]
+
+    def mark_ticket_event_delivered(self, event_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE ticket_events SET delivered_at = CURRENT_TIMESTAMP
+                WHERE event_id = ?
+                """,
+                (event_id,),
+            )
+
+    @staticmethod
+    def _ticket_from_row(row) -> TicketRecord:
+        return TicketRecord(
+            ticket_id=row[0],
+            guild_id=row[1],
+            channel_id=row[2],
+            message_id=row[3],
+            creator_id=row[4],
+            ticket_type=row[5],
+            reason=row[6],
+            status=row[7],
+            assigned_staff_id=row[8],
+            closed_by_id=row[9],
+            closing_summary=row[10],
+        )
+
+    @classmethod
+    def _get_ticket_by_id(
+        cls,
+        connection: sqlite3.Connection,
+        ticket_id: str,
+    ) -> TicketRecord:
+        row = connection.execute(
+            "SELECT * FROM tickets WHERE ticket_id = ?",
+            (ticket_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("O ticket não foi encontrado.")
+        return cls._ticket_from_row(row)
+
+    @classmethod
+    def _get_ticket_by_channel(
+        cls,
+        connection: sqlite3.Connection,
+        channel_id: int,
+    ) -> TicketRecord:
+        row = connection.execute(
+            "SELECT * FROM tickets WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Este canal não é um ticket registrado.")
+        return cls._ticket_from_row(row)
+
+    @staticmethod
+    def _add_ticket_event(
+        connection: sqlite3.Connection,
+        record: TicketRecord,
+        event_type: str,
+        actor_id: int,
+        data: dict[str, str | int | None],
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO ticket_events (
+                event_id, ticket_id, guild_id, event_type, actor_id, data_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uuid.uuid4().hex,
+                record.ticket_id,
+                record.guild_id,
+                event_type,
+                actor_id,
+                json.dumps(data, ensure_ascii=False),
+            ),
+        )
+
+    @staticmethod
+    def _validate_ticket_limit(limit: int) -> None:
+        if not 1 <= limit <= 25:
+            raise ValueError("O limite de tickets por usuário deve estar entre 1 e 25.")
+
     def _save(self, guild_id: int, config: TicketPanelConfig) -> None:
         with self._connect() as connection:
             self._save_config(connection, guild_id, config)
@@ -288,14 +892,22 @@ class TicketConfigStore:
         connection.execute(
             """
             INSERT INTO guild_ticket_config (
-                guild_id, title, description, choices_json, color
+                guild_id, title, description, choices_json, color,
+                staff_role_id, ticket_category_id, ratings_channel_id,
+                logs_channel_id, archive_category_id, max_open_tickets
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 title = excluded.title,
                 description = excluded.description,
                 choices_json = excluded.choices_json,
-                color = excluded.color
+                color = excluded.color,
+                staff_role_id = excluded.staff_role_id,
+                ticket_category_id = excluded.ticket_category_id,
+                ratings_channel_id = excluded.ratings_channel_id,
+                logs_channel_id = excluded.logs_channel_id,
+                archive_category_id = excluded.archive_category_id,
+                max_open_tickets = excluded.max_open_tickets
             """,
             (
                 guild_id,
@@ -303,6 +915,12 @@ class TicketConfigStore:
                 config.description,
                 choices_json,
                 config.color,
+                config.staff_role_id,
+                config.ticket_category_id,
+                config.ratings_channel_id,
+                config.logs_channel_id,
+                config.archive_category_id,
+                config.max_open_tickets,
             ),
         )
 

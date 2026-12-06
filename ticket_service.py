@@ -69,14 +69,20 @@ def user_is_staff(member: Any, staff_role_id: int | None) -> bool:
     return bool(staff_role and staff_role in member.roles)
 
 
-def build_ticket_overwrites(guild: Any, user: Any, staff_role: Any | None) -> dict[Any, discord.PermissionOverwrite]:
+def build_ticket_overwrites(
+    guild: Any,
+    user: Any,
+    staff_role: Any | None,
+    *,
+    archived: bool = False,
+) -> dict[Any, discord.PermissionOverwrite]:
     overwrites: dict[Any, discord.PermissionOverwrite] = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
         user: discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True,
-            read_message_history=True,
-            attach_files=True,
+            view_channel=not archived,
+            send_messages=not archived,
+            read_message_history=not archived,
+            attach_files=not archived,
         ),
         guild.me: discord.PermissionOverwrite(
             view_channel=True,

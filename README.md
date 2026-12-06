@@ -42,8 +42,11 @@ CATEGORIA_TICKETS_ID=
 ```
 
 `TOKEN` também pode ser usado no lugar de `DISCORD_TOKEN` por compatibilidade.
-Se ambos estiverem definidos, `DISCORD_TOKEN` tem prioridade. Os três IDs são
-opcionais; deixe o valor vazio se não for configurar algum deles.
+Se ambos estiverem definidos, `DISCORD_TOKEN` tem prioridade. `STAFF_ROLE_ID`,
+`AVALIACOES_CHANNEL_ID` e `CATEGORIA_TICKETS_ID` são valores legados opcionais:
+na primeira inicialização, o bot os importa como valores iniciais para cada
+servidor. Depois, configure e ajuste cargos e canais individualmente pela
+interface `/setup`.
 
 O arquivo `.env` está excluído do Git. Não adicione tokens ou outros segredos
 ao repositório.
@@ -65,7 +68,17 @@ administrador pode alterar os textos e a cor do embed (em hexadecimal, como
 `#5865F2`), adicionar/editar/remover opções, escolher o emoji de cada opção em
 um menu e publicar ou atualizar o painel. Opções novas usam uma dica padrão no
 formulário de abertura. `/painel_tickets` publica diretamente a configuração
-atual.
+atual. Em **Configurar servidor**, selecione o cargo de atendimento, categoria
+dos tickets, canal de logs, categoria de arquivamento e canal de avaliações.
+O menu de cargos é paginado para incluir todos os cargos disponíveis; cargos
+gerenciados e `@everyone` não podem ser selecionados. Ao atualizar um painel, a
+confirmação indica o canal e inclui um link direto para a mensagem editada.
+Defina também o limite simultâneo por usuário (padrão: 5).
+
+O canal de logs recebe abertura, atribuição, fechamento e reabertura. Para
+fechar, o staff informa um resumo obrigatório de pelo menos 50 caracteres. O
+canal do ticket é arquivado, não apagado: o histórico fica preservado e a equipe
+pode reabri-lo pelo botão do canal.
 
 As configurações ficam no arquivo local `ticket_config.sqlite3`, que é ignorado
 pelo Git. Inclua backups desse arquivo se precisar preservar as configurações
