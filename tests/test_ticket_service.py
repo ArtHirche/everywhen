@@ -5,7 +5,9 @@ import discord
 
 from ticket_service import (
     build_ticket_overwrites,
+    format_discord_timestamp,
     format_rating_stars,
+    format_ticket_close_timer,
     parse_ticket_embed,
     sanitize_channel_name,
     user_is_staff,
@@ -16,6 +18,14 @@ class TicketServiceTests(unittest.TestCase):
     def test_format_rating_stars(self):
         self.assertEqual(format_rating_stars(3), "⭐⭐⭐☆☆ (3/5)")
         self.assertEqual(format_rating_stars(0), "☆☆☆☆☆ (0/5)")
+
+    def test_format_discord_timestamp_and_close_timer(self):
+        self.assertEqual(format_discord_timestamp(1796742000, "R"), "<t:1796742000:R>")
+        self.assertEqual(format_discord_timestamp(1796742000, "T"), "<t:1796742000:T>")
+        self.assertEqual(
+            format_ticket_close_timer(1796742000),
+            "<t:1796742000:R> (<t:1796742000:T>)",
+        )
 
     def test_sanitize_channel_name(self):
         self.assertEqual(sanitize_channel_name("João da Silva!"), "ticket-joao-da-silva")

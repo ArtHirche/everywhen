@@ -38,9 +38,14 @@ equipe configurada.
 - **Assumir Ticket** — disponível para a equipe; identifica quem atenderá o
   ticket.
 - **Fechar Ticket** — disponível para a equipe; solicita um resumo obrigatório
-  de pelo menos 50 caracteres e arquiva o canal, preservando o histórico.
-- **Reabrir Ticket** — disponível para a equipe em um canal arquivado; restaura
-  o acesso do solicitante e move o canal de volta para a categoria ativa.
+  de pelo menos 50 caracteres e inicia uma contagem regressiva de **10 minutos**
+  no chat com o formato nativo de tempo do Discord (`<t:...:R>` / `<t:...:T>`).
+  Durante esses 10 minutos o ticket continua ativo; ao fim do prazo, o canal é
+  arquivado automaticamente, preservando o histórico, e a avaliação por DM é enviada.
+- **Reabrir Ticket** — disponível para a equipe tanto durante a contagem de
+  10 minutos (cancelando o arquivamento automático) quanto em um canal já
+  arquivado (restaurando o acesso do solicitante e movendo o canal de volta para
+  a categoria ativa).
 
 O ticket é registrado no banco e seus controles são restaurados após reinício.
 Tickets abertos existentes no formato antigo também são importados

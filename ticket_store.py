@@ -12,6 +12,7 @@ from typing import Iterator
 MAX_TICKET_CHOICES = 25
 DEFAULT_MAX_OPEN_TICKETS = 5
 MIN_CLOSE_SUMMARY_CHARS = 50
+TICKET_CLOSE_DELAY_SECONDS = 600
 DEFAULT_PANEL_COLOR = 0x5865F2
 DEFAULT_PANEL_TITLE = "🎧 Central de Suporte e Atendimento"
 DEFAULT_PANEL_DESCRIPTION = (
@@ -21,6 +22,11 @@ DEFAULT_PANEL_DESCRIPTION = (
     "🛠️ **Outro Motivo / Suporte:** Tire dúvidas ou solicite auxílio geral."
 )
 DEFAULT_NEW_TICKET_PROMPT = "Descreva os detalhes do seu ticket..."
+TICKET_SELECT_COLUMNS = (
+    "ticket_id, guild_id, channel_id, message_id, creator_id, ticket_type, "
+    "reason, status, assigned_staff_id, closed_by_id, closing_summary, "
+    "close_scheduled_at, close_notice_message_id"
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,8 @@ class TicketRecord:
     assigned_staff_id: int | None
     closed_by_id: int | None
     closing_summary: str | None
+    close_scheduled_at: int | None = None
+    close_notice_message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -163,11 +171,25 @@ class TicketConfigStore:
                     assigned_staff_id INTEGER,
                     closed_by_id INTEGER,
                     closing_summary TEXT,
+                    close_scheduled_at INTEGER,
+                    close_notice_message_id INTEGER,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
+            ticket_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(tickets)")
+            }
+            ticket_migrations = {
+                "close_scheduled_at": "INTEGER",
+                "close_notice_message_id": "INTEGER",
+            }
+            for name, definition in ticket_migrations.items():
+                if name not in ticket_columns:
+                    connection.execute(
+                        f"ALTER TABLE tickets ADD COLUMN {name} {definition}"
+                    )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tickets_guild_creator_status "
                 "ON tickets (guild_id, creator_id, status)"
@@ -545,7 +567,7 @@ class TicketConfigStore:
     def get_ticket(self, channel_id: int) -> TicketRecord | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT * FROM tickets WHERE channel_id = ?",
+                f"SELECT {TICKET_SELECT_COLUMNS} FROM tickets WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
         return self._ticket_from_row(row) if row else None
@@ -553,8 +575,8 @@ class TicketConfigStore:
     def get_restorable_tickets(self, guild_id: int) -> list[TicketRecord]:
         with self._connect() as connection:
             rows = connection.execute(
-                """
-                SELECT * FROM tickets
+                f"""
+                SELECT {TICKET_SELECT_COLUMNS} FROM tickets
                 WHERE guild_id = ? AND status IN ('open', 'closing', 'archived')
                     AND channel_id IS NOT NULL AND message_id IS NOT NULL
                 """,
@@ -574,7 +596,7 @@ class TicketConfigStore:
     ) -> TicketRecord:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT * FROM tickets WHERE channel_id = ?",
+                f"SELECT {TICKET_SELECT_COLUMNS} FROM tickets WHERE channel_id = ?",
                 (channel_id,),
             ).fetchone()
             if row:
@@ -652,6 +674,7 @@ class TicketConfigStore:
         channel_id: int,
         closer_id: int,
         summary: str,
+        close_scheduled_at: int | None = None,
     ) -> TicketRecord:
         summary = summary.strip()
         if len(summary) < MIN_CLOSE_SUMMARY_CHARS:
@@ -667,15 +690,32 @@ class TicketConfigStore:
             cursor = connection.execute(
                 """
                 UPDATE tickets SET status = 'closing', closed_by_id = ?,
-                    closing_summary = ?,
+                    closing_summary = ?, close_scheduled_at = ?,
+                    close_notice_message_id = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE channel_id = ? AND status = 'open'
                 """,
-                (closer_id, summary, channel_id),
+                (closer_id, summary, close_scheduled_at, channel_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError("Este ticket já está sendo finalizado.")
             return self._get_ticket_by_channel(connection, channel_id)
+
+    def set_close_notice_message(
+        self,
+        ticket_id: str,
+        notice_message_id: int | None,
+    ) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE tickets SET close_notice_message_id = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE ticket_id = ? AND status = 'closing'
+                """,
+                (notice_message_id, ticket_id),
+            )
+            return self._get_ticket_by_id(connection, ticket_id)
 
     def finish_close_ticket(self, channel_id: int) -> TicketRecord:
         with self._connect() as connection:
@@ -683,6 +723,8 @@ class TicketConfigStore:
             cursor = connection.execute(
                 """
                 UPDATE tickets SET status = 'archived',
+                    close_scheduled_at = NULL,
+                    close_notice_message_id = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE channel_id = ? AND status = 'closing'
                 """,
@@ -713,11 +755,48 @@ class TicketConfigStore:
             connection.execute(
                 """
                 UPDATE tickets SET status = 'open', closed_by_id = NULL,
-                    closing_summary = NULL, updated_at = CURRENT_TIMESTAMP
+                    closing_summary = NULL, close_scheduled_at = NULL,
+                    close_notice_message_id = NULL,
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE channel_id = ? AND status = 'closing'
                 """,
                 (channel_id,),
             )
+
+    def reopen_closing_ticket(
+        self,
+        channel_id: int,
+        actor_id: int,
+    ) -> TicketRecord:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = self._get_ticket_by_channel(connection, channel_id)
+            if record.status != "closing":
+                raise ValueError("Este ticket não está aguardando encerramento.")
+            connection.execute(
+                """
+                UPDATE tickets SET status = 'open', closed_by_id = NULL,
+                    closing_summary = NULL, close_scheduled_at = NULL,
+                    close_notice_message_id = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE channel_id = ? AND status = 'closing'
+                """,
+                (channel_id,),
+            )
+            record = self._get_ticket_by_channel(connection, channel_id)
+            self._add_ticket_event(
+                connection,
+                record,
+                "reopened",
+                actor_id,
+                {
+                    "channel_id": channel_id,
+                    "creator_id": record.creator_id,
+                    "ticket_type": record.ticket_type,
+                    "actor_id": actor_id,
+                },
+            )
+            return record
 
     def reopen_ticket(self, channel_id: int, actor_id: int) -> TicketRecord:
         with self._connect() as connection:
@@ -748,6 +827,7 @@ class TicketConfigStore:
                 """
                 UPDATE tickets SET status = 'open', assigned_staff_id = NULL,
                     closed_by_id = NULL, closing_summary = NULL,
+                    close_scheduled_at = NULL, close_notice_message_id = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE channel_id = ? AND status = 'archived'
                 """,
@@ -816,6 +896,8 @@ class TicketConfigStore:
             assigned_staff_id=row[8],
             closed_by_id=row[9],
             closing_summary=row[10],
+            close_scheduled_at=row[11],
+            close_notice_message_id=row[12],
         )
 
     @classmethod
@@ -825,7 +907,7 @@ class TicketConfigStore:
         ticket_id: str,
     ) -> TicketRecord:
         row = connection.execute(
-            "SELECT * FROM tickets WHERE ticket_id = ?",
+            f"SELECT {TICKET_SELECT_COLUMNS} FROM tickets WHERE ticket_id = ?",
             (ticket_id,),
         ).fetchone()
         if row is None:
@@ -839,7 +921,7 @@ class TicketConfigStore:
         channel_id: int,
     ) -> TicketRecord:
         row = connection.execute(
-            "SELECT * FROM tickets WHERE channel_id = ?",
+            f"SELECT {TICKET_SELECT_COLUMNS} FROM tickets WHERE channel_id = ?",
             (channel_id,),
         ).fetchone()
         if row is None:

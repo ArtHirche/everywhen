@@ -76,9 +76,11 @@ confirmação indica o canal e inclui um link direto para a mensagem editada.
 Defina também o limite simultâneo por usuário (padrão: 5).
 
 O canal de logs recebe abertura, atribuição, fechamento e reabertura. Para
-fechar, o staff informa um resumo obrigatório de pelo menos 50 caracteres. O
-canal do ticket é arquivado, não apagado: o histórico fica preservado e a equipe
-pode reabri-lo pelo botão do canal.
+fechar, o staff informa um resumo obrigatório de pelo menos 50 caracteres; o
+ticket permanece ativo por **10 minutos** com um timer nativo do Discord no chat
+(`<t:...:R>` / `<t:...:T>`) antes de ser arquivado automaticamente. O canal do
+ticket é arquivado, não apagado: o histórico fica preservado e a equipe pode
+reabri-lo tanto durante a contagem regressiva quanto depois de arquivado.
 
 As configurações ficam no arquivo local `ticket_config.sqlite3`, que é ignorado
 pelo Git. Inclua backups desse arquivo se precisar preservar as configurações

@@ -126,14 +126,104 @@ class TicketConfigStoreTests(unittest.TestCase):
         self.store.set_ticket_channel(ticket_id, 200)
         self.store.mark_ticket_open(ticket_id, 300)
         summary = "Atendimento concluído e a dúvida foi resolvida com sucesso."
-        self.store.begin_close_ticket(200, 400, summary)
+        self.store.begin_close_ticket(200, 400, summary, close_scheduled_at=1796742600)
+        self.store.set_close_notice_message(ticket_id, 301)
         self.store.cancel_close_ticket(200)
 
-        self.assertEqual(self.store.get_ticket(200).status, "open")
+        reopened = self.store.get_ticket(200)
+        self.assertEqual(reopened.status, "open")
+        self.assertIsNone(reopened.close_scheduled_at)
+        self.assertIsNone(reopened.close_notice_message_id)
         self.assertEqual(
             [event.event_type for event in self.store.list_pending_ticket_events(1)],
             ["opened"],
         )
+
+    def test_scheduled_close_can_be_reopened_without_hitting_open_limit(self):
+        self.store.update_panel_text(
+            1,
+            "Ajuda",
+            "Fale com a equipe.",
+            max_open_tickets=1,
+        )
+        ticket_id = self.store.create_ticket(1, 100, "Suporte", "Preciso de ajuda")
+        self.store.set_ticket_channel(ticket_id, 200)
+        self.store.mark_ticket_open(ticket_id, 300)
+        self.store.claim_ticket(200, 400)
+        summary = "Atendimento concluído e a dúvida foi resolvida com sucesso."
+        closing = self.store.begin_close_ticket(
+            200,
+            400,
+            summary,
+            close_scheduled_at=1796742600,
+        )
+        closing = self.store.set_close_notice_message(closing.ticket_id, 301)
+        self.assertEqual(closing.close_scheduled_at, 1796742600)
+        self.assertEqual(closing.close_notice_message_id, 301)
+
+        reopened = self.store.reopen_closing_ticket(200, 401)
+        self.assertEqual(reopened.status, "open")
+        self.assertEqual(reopened.assigned_staff_id, 400)
+        self.assertIsNone(reopened.closed_by_id)
+        self.assertIsNone(reopened.closing_summary)
+        self.assertIsNone(reopened.close_scheduled_at)
+        self.assertIsNone(reopened.close_notice_message_id)
+        self.assertEqual(
+            [event.event_type for event in self.store.list_pending_ticket_events(1)],
+            ["opened", "assigned", "reopened"],
+        )
+
+    def test_legacy_tickets_table_migrates_scheduled_close_columns(self):
+        legacy_path = Path(self.temp_dir.name) / "legacy_tickets.sqlite3"
+        connection = sqlite3.connect(legacy_path)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER UNIQUE,
+                    message_id INTEGER,
+                    creator_id INTEGER NOT NULL,
+                    ticket_type TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    assigned_staff_id INTEGER,
+                    closed_by_id INTEGER,
+                    closing_summary TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO tickets (
+                    ticket_id, guild_id, channel_id, message_id, creator_id,
+                    ticket_type, reason, status
+                ) VALUES ('legacy-1', 1, 200, 300, 100, 'Suporte', 'Ajuda', 'open')
+                """
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        migrated_store = TicketConfigStore(legacy_path)
+        loaded = migrated_store.get_ticket(200)
+        self.assertIsNotNone(loaded)
+        self.assertIsNone(loaded.close_scheduled_at)
+        self.assertIsNone(loaded.close_notice_message_id)
+
+        summary = "Atendimento concluído e a dúvida foi resolvida com sucesso."
+        closing = migrated_store.begin_close_ticket(
+            200,
+            400,
+            summary,
+            close_scheduled_at=1796742600,
+        )
+        closing = migrated_store.set_close_notice_message(closing.ticket_id, 305)
+        self.assertEqual(closing.close_scheduled_at, 1796742600)
+        self.assertEqual(closing.close_notice_message_id, 305)
 
     def test_reopening_respects_per_user_open_ticket_limit(self):
         self.store.update_panel_text(

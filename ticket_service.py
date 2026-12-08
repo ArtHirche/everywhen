@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import discord
@@ -47,6 +48,19 @@ def format_rating_stars(nota: int) -> str:
     estrelas_cheias = "⭐" * nota
     estrelas_vazias = "☆" * (5 - nota)
     return f"{estrelas_cheias}{estrelas_vazias} ({nota}/5)"
+
+
+def format_discord_timestamp(unix_timestamp: int, style: str = "R") -> str:
+    return discord.utils.format_dt(
+        datetime.fromtimestamp(int(unix_timestamp), tz=timezone.utc),
+        style=style,
+    )
+
+
+def format_ticket_close_timer(close_scheduled_at: int) -> str:
+    relative = format_discord_timestamp(close_scheduled_at, "R")
+    exact_time = format_discord_timestamp(close_scheduled_at, "T")
+    return f"{relative} ({exact_time})"
 
 
 def sanitize_channel_name(username: str, prefix: str = "ticket") -> str:

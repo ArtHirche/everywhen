@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -10,7 +12,9 @@ from discord.ext import commands
 from config import settings, validate_settings
 from ticket_service import (
     build_ticket_overwrites,
+    format_discord_timestamp,
     format_rating_stars,
+    format_ticket_close_timer,
     parse_ticket_embed,
     sanitize_channel_name,
     user_is_staff,
@@ -20,6 +24,7 @@ from ticket_store import (
     DEFAULT_NEW_TICKET_PROMPT,
     MIN_CLOSE_SUMMARY_CHARS,
     MAX_TICKET_CHOICES,
+    TICKET_CLOSE_DELAY_SECONDS,
     TicketChoice,
     TicketConfigStore,
     TicketEvent,
@@ -70,15 +75,25 @@ def criar_embed_status_ticket(
         else discord.Embed(title=f"🎫 Ticket de Atendimento — {ticket.ticket_type}")
     )
     archived = ticket.status == "archived"
-    embed.description = (
-        "🔒 Ticket arquivado. O histórico foi preservado."
-        if archived
-        else "Ticket aberto. A equipe poderá continuar o atendimento."
-    )
+    closing = ticket.status == "closing" and ticket.close_scheduled_at is not None
+    if archived:
+        embed.description = "🔒 Ticket arquivado. O histórico foi preservado."
+        embed.color = discord.Color.red()
+    elif closing:
+        timer_text = format_ticket_close_timer(ticket.close_scheduled_at)
+        embed.description = (
+            "⏳ Fechamento agendado. O ticket permanece ativo e será "
+            f"arquivado {timer_text}."
+        )
+        embed.color = discord.Color.orange()
+    else:
+        embed.description = "Ticket aberto. A equipe poderá continuar o atendimento."
+        embed.color = discord.Color.green()
     for index in reversed(range(len(embed.fields))):
         if embed.fields[index].name in {
             "📝 Resumo do atendimento",
             "🔒 Finalizado por",
+            "⏳ Arquivamento previsto",
         }:
             embed.remove_field(index)
 
@@ -108,7 +123,23 @@ def criar_embed_status_ticket(
             value=staff_value,
             inline=True,
         )
-    if archived:
+    if closing:
+        embed.add_field(
+            name="⏳ Arquivamento previsto",
+            value=format_ticket_close_timer(ticket.close_scheduled_at),
+            inline=True,
+        )
+        embed.add_field(
+            name="🔒 Finalizado por",
+            value=f"<@{ticket.closed_by_id}>",
+            inline=True,
+        )
+        embed.add_field(
+            name="📝 Resumo do atendimento",
+            value=ticket.closing_summary or "Sem resumo",
+            inline=False,
+        )
+    elif archived:
         embed.add_field(
             name="📝 Resumo do atendimento",
             value=ticket.closing_summary or "Sem resumo",
@@ -163,11 +194,17 @@ class TicketBot(commands.Bot):
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self._restored_ticket_message_ids: set[int] = set()
+        self._close_tasks: dict[int, asyncio.Task] = {}
         self.ticket_store = TicketConfigStore()
 
     async def setup_hook(self):
         self.add_view(PainelTicketView(self.ticket_store, DEFAULT_TICKET_CONFIG))
         await self.tree.sync()
+
+    async def close(self):
+        for channel_id in list(self._close_tasks):
+            self.cancel_scheduled_ticket_archive(channel_id)
+        await super().close()
 
     def initialize_guild_settings(self, guild_id: int) -> TicketPanelConfig:
         return self.ticket_store.initialize_legacy_settings(
@@ -291,11 +328,16 @@ class TicketBot(commands.Bot):
                         ticket.message_id,
                     )
                     try:
-                        view = (
-                            TicketArchivedView(self.ticket_store, ticket)
-                            if ticket.status == "archived"
-                            else ControleTicketView(self.ticket_store, ticket)
-                        )
+                        if ticket.status == "archived":
+                            view = TicketArchivedView(self.ticket_store, ticket)
+                        elif (
+                            ticket.status == "closing"
+                            and ticket.close_scheduled_at is not None
+                            and ticket.close_scheduled_at > int(time.time())
+                        ):
+                            view = TicketClosingView(self.ticket_store, ticket)
+                        else:
+                            view = ControleTicketView(self.ticket_store, ticket)
                         message = await channel.send(
                             embed=criar_embed_ticket(ticket),
                             view=view,
@@ -318,29 +360,82 @@ class TicketBot(commands.Bot):
                     continue
 
                 if ticket.status == "closing":
-                    try:
-                        archived_ticket = await archive_ticket_channel(
-                            ticket,
-                            channel,
-                            message,
-                            self.ticket_store,
-                            config,
-                            guild,
-                        )
+                    now = int(time.time())
+                    if (
+                        ticket.close_scheduled_at is not None
+                        and ticket.close_scheduled_at > now
+                    ):
+                        try:
+                            await message.edit(
+                                embed=criar_embed_status_ticket(
+                                    message.embeds[0] if message.embeds else None,
+                                    ticket,
+                                ),
+                                view=TicketClosingView(self.ticket_store, ticket),
+                            )
+                        except discord.HTTPException:
+                            logger.exception(
+                                "Could not refresh closing ticket controls %s",
+                                ticket.channel_id,
+                            )
                         self.add_view(
-                            TicketArchivedView(self.ticket_store, archived_ticket),
-                            message_id=archived_ticket.message_id,
+                            TicketClosingView(self.ticket_store, ticket),
+                            message_id=ticket.message_id,
                         )
-                    except (discord.HTTPException, ValueError, sqlite3.Error):
-                        logger.exception(
-                            "Could not finish archiving ticket %s after restart",
-                            ticket.channel_id,
-                        )
-                        continue
+                        if ticket.close_notice_message_id is not None:
+                            self.add_view(
+                                TicketClosingView(
+                                    self.ticket_store,
+                                    ticket,
+                                    custom_id="reabrir_ticket_timer_btn",
+                                ),
+                                message_id=ticket.close_notice_message_id,
+                            )
+                        self.schedule_ticket_archive(ticket)
+                    else:
+                        notice_message_id = ticket.close_notice_message_id
+                        try:
+                            archived_ticket = await archive_ticket_channel(
+                                ticket,
+                                channel,
+                                message,
+                                self.ticket_store,
+                                config,
+                                guild,
+                                ticket_bot=self,
+                            )
+                            self.add_view(
+                                TicketArchivedView(self.ticket_store, archived_ticket),
+                                message_id=archived_ticket.message_id,
+                            )
+                            await self._update_close_notice_message(
+                                channel,
+                                notice_message_id,
+                                (
+                                    "🔒 **Ticket arquivado** "
+                                    f"({format_discord_timestamp(int(time.time()), 'f')}). "
+                                    "O histórico foi preservado e a equipe pode reabri-lo "
+                                    "pelo botão de controle."
+                                ),
+                            )
+                            await send_ticket_rating_request(
+                                archived_ticket,
+                                config,
+                                ticket_bot=self,
+                            )
+                        except (discord.HTTPException, ValueError, sqlite3.Error):
+                            logger.exception(
+                                "Could not finish archiving ticket %s after restart",
+                                ticket.channel_id,
+                            )
+                            continue
                 elif ticket.status == "archived":
                     try:
                         await message.edit(
-                            embed=criar_embed_status_ticket(message.embeds[0], ticket),
+                            embed=criar_embed_status_ticket(
+                                message.embeds[0] if message.embeds else None,
+                                ticket,
+                            ),
                             view=TicketArchivedView(self.ticket_store, ticket),
                         )
                     except discord.HTTPException:
@@ -355,7 +450,10 @@ class TicketBot(commands.Bot):
                 else:
                     try:
                         await message.edit(
-                            embed=criar_embed_status_ticket(message.embeds[0], ticket),
+                            embed=criar_embed_status_ticket(
+                                message.embeds[0] if message.embeds else None,
+                                ticket,
+                            ),
                             view=ControleTicketView(self.ticket_store, ticket),
                         )
                     except discord.HTTPException:
@@ -374,6 +472,198 @@ class TicketBot(commands.Bot):
 
         if restored:
             logger.info("Restored controls for %s ticket(s)", restored)
+
+    def cancel_scheduled_ticket_archive(self, channel_id: int) -> None:
+        task = self._close_tasks.pop(channel_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def schedule_ticket_archive(self, ticket: TicketRecord) -> asyncio.Task | None:
+        if ticket.channel_id is None or ticket.close_scheduled_at is None:
+            return None
+        self.cancel_scheduled_ticket_archive(ticket.channel_id)
+        delay = max(0.0, ticket.close_scheduled_at - time.time())
+        task = asyncio.create_task(
+            self._run_scheduled_ticket_archive(
+                ticket.channel_id,
+                ticket.close_scheduled_at,
+                delay,
+            )
+        )
+        self._close_tasks[ticket.channel_id] = task
+        return task
+
+    async def _update_close_notice_message(
+        self,
+        channel: discord.abc.Messageable,
+        notice_message_id: int | None,
+        content: str,
+    ) -> bool:
+        if notice_message_id is None:
+            return False
+        try:
+            notice_message = await channel.fetch_message(notice_message_id)
+            await notice_message.edit(content=content, view=None)
+            return True
+        except discord.NotFound:
+            return False
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception(
+                "Could not update close notice message %s",
+                notice_message_id,
+            )
+            return False
+
+    async def _run_scheduled_ticket_archive(
+        self,
+        channel_id: int,
+        expected_close_at: int,
+        delay: float,
+    ) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            ticket = self.ticket_store.get_ticket(channel_id)
+            if (
+                ticket is None
+                or ticket.status != "closing"
+                or ticket.close_scheduled_at != expected_close_at
+            ):
+                return
+
+            guild = self.get_guild(ticket.guild_id)
+            if guild is None:
+                logger.warning(
+                    "Guild %s unavailable for scheduled archive of ticket %s",
+                    ticket.guild_id,
+                    ticket.ticket_id,
+                )
+                return
+
+            channel = guild.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(channel_id)
+                except discord.NotFound:
+                    self.ticket_store.mark_ticket_missing(ticket.ticket_id)
+                    return
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.exception(
+                        "Could not fetch channel %s for scheduled archive",
+                        channel_id,
+                    )
+                    return
+
+            try:
+                message = await channel.fetch_message(ticket.message_id)
+            except discord.NotFound:
+                try:
+                    message = await channel.send(
+                        embed=criar_embed_ticket(ticket),
+                        view=TicketClosingView(self.ticket_store, ticket),
+                    )
+                    ticket = self.ticket_store.update_ticket_message(
+                        ticket.ticket_id,
+                        message.id,
+                    )
+                except (discord.Forbidden, discord.HTTPException, sqlite3.Error):
+                    logger.exception(
+                        "Could not recreate ticket control message %s before archive",
+                        channel_id,
+                    )
+                    return
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not fetch control message %s for scheduled archive",
+                    ticket.message_id,
+                )
+                return
+
+            config = self.ticket_store.get_config(ticket.guild_id)
+            notice_message_id = ticket.close_notice_message_id
+            try:
+                archived_ticket = await archive_ticket_channel(
+                    ticket,
+                    channel,
+                    message,
+                    self.ticket_store,
+                    config,
+                    guild,
+                    ticket_bot=self,
+                )
+            except (
+                discord.Forbidden,
+                discord.HTTPException,
+                ValueError,
+                sqlite3.Error,
+            ) as exc:
+                logger.exception(
+                    "Scheduled archive failed for ticket channel %s",
+                    channel_id,
+                )
+                if not isinstance(exc, sqlite3.Error):
+                    current = self.ticket_store.get_ticket(channel_id)
+                    if current and current.status == "closing":
+                        self.ticket_store.cancel_close_ticket(channel_id)
+                        current = self.ticket_store.get_ticket(channel_id)
+                    if current and current.status == "open":
+                        try:
+                            await message.edit(
+                                embed=criar_embed_status_ticket(
+                                    message.embeds[0] if message.embeds else None,
+                                    current,
+                                ),
+                                view=ControleTicketView(self.ticket_store, current),
+                            )
+                            self.add_view(
+                                ControleTicketView(self.ticket_store, current),
+                                message_id=current.message_id,
+                            )
+                        except (discord.Forbidden, discord.HTTPException):
+                            logger.exception(
+                                "Could not restore control message after failed archive for %s",
+                                channel_id,
+                            )
+                        updated = await self._update_close_notice_message(
+                            channel,
+                            notice_message_id,
+                            "⚠️ Não foi possível arquivar o ticket automaticamente. "
+                            "Ele permanece aberto; verifique as permissões e `/setup`.",
+                        )
+                        if not updated:
+                            try:
+                                await channel.send(
+                                    "⚠️ Não foi possível arquivar o ticket automaticamente. "
+                                    "Ele permanece aberto; verifique as permissões e `/setup`."
+                                )
+                            except (discord.Forbidden, discord.HTTPException):
+                                logger.exception(
+                                    "Could not notify channel %s about failed archive",
+                                    channel_id,
+                                )
+                return
+
+            self.add_view(
+                TicketArchivedView(self.ticket_store, archived_ticket),
+                message_id=archived_ticket.message_id,
+            )
+            await self._update_close_notice_message(
+                channel,
+                notice_message_id,
+                (
+                    "🔒 **Ticket arquivado** "
+                    f"({format_discord_timestamp(int(time.time()), 'f')}). "
+                    "O histórico foi preservado e a equipe pode reabri-lo "
+                    "pelo botão de controle."
+                ),
+            )
+            await send_ticket_rating_request(archived_ticket, config, ticket_bot=self)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._close_tasks.get(channel_id) is asyncio.current_task():
+                self._close_tasks.pop(channel_id, None)
 
     async def flush_ticket_logs(self, guild_id: int) -> int:
         config = self.ticket_store.get_config(guild_id)
@@ -457,7 +747,7 @@ class TicketBot(commands.Bot):
                         guild,
                         creator,
                         staff_role,
-                        archived=ticket.status in {"closing", "archived"},
+                        archived=ticket.status == "archived",
                     ),
                     reason="Atualização do cargo de atendimento",
                 )
@@ -738,65 +1028,231 @@ class TicketCloseSummaryModal(ui.Modal, title="Finalizar ticket"):
                 "Apenas a equipe configurada pode finalizar este ticket.",
                 ephemeral=True,
             )
+        archive_category = (
+            interaction.guild.get_channel(config.archive_category_id)
+            if interaction.guild and config.archive_category_id
+            else None
+        )
+        if not isinstance(archive_category, discord.CategoryChannel):
+            return await interaction.response.send_message(
+                "A categoria de arquivamento não está configurada corretamente. "
+                "Revise `/setup` antes de fechar o ticket.",
+                ephemeral=True,
+            )
+
+        close_scheduled_at = int(time.time()) + TICKET_CLOSE_DELAY_SECONDS
         try:
             ticket = self.store.begin_close_ticket(
                 self.ticket.channel_id,
                 interaction.user.id,
                 self.resumo.value,
+                close_scheduled_at=close_scheduled_at,
             )
         except ValueError as exc:
             return await interaction.response.send_message(str(exc), ephemeral=True)
-
-        await interaction.response.defer(ephemeral=True)
-        try:
-            await archive_ticket_channel(
-                ticket,
-                interaction.channel,
-                self.ticket_message,
-                self.store,
-                config,
-                interaction.guild,
-            )
-        except (
-            discord.Forbidden,
-            discord.HTTPException,
-            ValueError,
-            sqlite3.Error,
-        ) as exc:
-            logger.exception("Could not archive ticket %s", ticket.channel_id)
-            if isinstance(exc, sqlite3.Error):
-                return await interaction.followup.send(
-                    "O banco de tickets falhou durante o fechamento. A equipe deve "
-                    "verificar o estado do canal e os logs do bot antes de tentar novamente.",
-                    ephemeral=True,
-                )
-            current_ticket = self.store.get_ticket(ticket.channel_id)
-            if current_ticket and current_ticket.status == "archived":
-                return await interaction.followup.send(
-                    "O ticket foi arquivado e o histórico está preservado, mas o "
-                    "bot não conseguiu atualizar os controles da mensagem. "
-                    "Os controles serão reparados na próxima inicialização.",
-                    ephemeral=True,
-                )
-            self.store.cancel_close_ticket(ticket.channel_id)
-            return await interaction.followup.send(
-                "Não foi possível arquivar o ticket. Ele continua aberto; "
-                "verifique as permissões e tente novamente.",
+        except sqlite3.Error:
+            logger.exception("Could not schedule close for ticket %s", self.ticket.channel_id)
+            return await interaction.response.send_message(
+                "O banco de tickets falhou ao agendar o fechamento. Tente novamente.",
                 ephemeral=True,
             )
 
-        await send_ticket_rating_request(ticket, config)
-        pending_logs = len(
-            self.store.list_pending_ticket_events(ticket.guild_id)
+        await interaction.response.defer(ephemeral=True)
+        timer_text = format_ticket_close_timer(close_scheduled_at)
+        notice_message = None
+        try:
+            notice_view = TicketClosingView(
+                self.store,
+                ticket,
+                custom_id="reabrir_ticket_timer_btn",
+            )
+            notice_message = await interaction.channel.send(
+                content=(
+                    f"⏳ **Fechamento agendado por {interaction.user.mention}.**\n"
+                    "Este ticket permanecerá ativo e será arquivado "
+                    f"automaticamente {timer_text}.\n"
+                    "A equipe pode cancelar o encerramento e reabrir o ticket "
+                    "pelo botão abaixo."
+                ),
+                view=notice_view,
+                allowed_mentions=discord.AllowedMentions(users=[interaction.user]),
+            )
+            ticket = self.store.set_close_notice_message(
+                ticket.ticket_id,
+                notice_message.id,
+            )
+            control_embed = criar_embed_status_ticket(
+                self.ticket_message.embeds[0] if self.ticket_message.embeds else None,
+                ticket,
+            )
+            control_view = TicketClosingView(self.store, ticket)
+            await self.ticket_message.edit(
+                embed=control_embed,
+                view=control_view,
+            )
+            bot.add_view(control_view, message_id=ticket.message_id)
+            bot.add_view(
+                TicketClosingView(
+                    self.store,
+                    ticket,
+                    custom_id="reabrir_ticket_timer_btn",
+                ),
+                message_id=notice_message.id,
+            )
+            bot.schedule_ticket_archive(ticket)
+        except (discord.Forbidden, discord.HTTPException, ValueError, sqlite3.Error):
+            logger.exception("Could not schedule archive for ticket %s", ticket.channel_id)
+            bot.cancel_scheduled_ticket_archive(ticket.channel_id)
+            self.store.cancel_close_ticket(ticket.channel_id)
+            if notice_message is not None:
+                try:
+                    await notice_message.delete()
+                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                    logger.exception(
+                        "Could not remove failed close notice message %s",
+                        notice_message.id,
+                    )
+            return await interaction.followup.send(
+                "Não foi possível agendar o fechamento do ticket. Ele continua "
+                "aberto; verifique as permissões e tente novamente.",
+                ephemeral=True,
+            )
+
+        delay_minutes = max(1, round(TICKET_CLOSE_DELAY_SECONDS / 60))
+        await interaction.followup.send(
+            f"⏳ Fechamento agendado! O ticket permanecerá ativo por "
+            f"**{delay_minutes} minutos** e será arquivado {timer_text}. "
+            "A equipe pode reabri-lo a qualquer momento.",
+            ephemeral=True,
         )
-        confirmation = "✅ Ticket arquivado. O histórico foi preservado e a equipe pode reabri-lo pelo botão no canal."
-        if pending_logs:
-            confirmation += (
-                " O canal de logs está indisponível; o evento será reenviado "
-                "automaticamente."
+
+
+class TicketClosingView(ui.View):
+    def __init__(
+        self,
+        store: TicketConfigStore,
+        ticket: TicketRecord,
+        *,
+        custom_id: str = "reabrir_ticket_fechando_btn",
+    ):
+        super().__init__(timeout=None)
+        self.store = store
+        self.ticket = ticket
+        self.reopen_button = ui.Button(
+            label="Reabrir Ticket",
+            style=discord.ButtonStyle.success,
+            emoji="🔓",
+            custom_id=custom_id,
+        )
+        self.reopen_button.callback = self.reabrir_ticket
+        self.add_item(self.reopen_button)
+
+    async def reabrir_ticket(self, interaction: discord.Interaction):
+        config = self.store.get_config(self.ticket.guild_id)
+        if (
+            interaction.guild_id != self.ticket.guild_id
+            or not user_is_staff(interaction.user, config.staff_role_id)
+        ):
+            return await interaction.response.send_message(
+                "Apenas a equipe configurada pode reabrir este ticket.",
+                ephemeral=True,
+            )
+        channel = interaction.channel
+        if interaction.guild is None or channel is None:
+            return await interaction.response.send_message(
+                "Não foi possível identificar o servidor ou canal.",
+                ephemeral=True,
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        existing = self.store.get_ticket(channel.id)
+        notice_message_id = (
+            existing.close_notice_message_id
+            if existing is not None
+            else self.ticket.close_notice_message_id
+        )
+        control_message_id = (
+            existing.message_id
+            if existing is not None
+            else self.ticket.message_id
+        )
+
+        bot.cancel_scheduled_ticket_archive(channel.id)
+        try:
+            ticket = self.store.reopen_closing_ticket(channel.id, interaction.user.id)
+        except ValueError as exc:
+            return await interaction.followup.send(str(exc), ephemeral=True)
+        except sqlite3.Error:
+            logger.exception("Could not cancel scheduled close for ticket %s", channel.id)
+            return await interaction.followup.send(
+                "O banco de tickets falhou ao reabrir o ticket. Tente novamente.",
+                ephemeral=True,
+            )
+
+        control_updated = False
+        if control_message_id is not None:
+            try:
+                control_message = (
+                    interaction.message
+                    if interaction.message and interaction.message.id == control_message_id
+                    else await channel.fetch_message(control_message_id)
+                )
+                control_view = ControleTicketView(self.store, ticket)
+                await control_message.edit(
+                    embed=criar_embed_status_ticket(
+                        control_message.embeds[0] if control_message.embeds else None,
+                        ticket,
+                    ),
+                    view=control_view,
+                )
+                bot.add_view(control_view, message_id=ticket.message_id)
+                control_updated = True
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                logger.exception(
+                    "Ticket %s reopened from closing state but control message could not be updated",
+                    ticket.channel_id,
+                )
+
+        notice_text = (
+            f"🔓 **Fechamento cancelado por {interaction.user.mention}.** "
+            "O ticket foi reaberto e voltou a ficar ativo."
+        )
+        notice_updated = False
+        if notice_message_id is not None:
+            try:
+                notice_message = (
+                    interaction.message
+                    if interaction.message and interaction.message.id == notice_message_id
+                    else await channel.fetch_message(notice_message_id)
+                )
+                await notice_message.edit(content=notice_text, view=None)
+                notice_updated = True
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                logger.exception(
+                    "Could not update close notice message %s on reopen",
+                    notice_message_id,
+                )
+        if not notice_updated:
+            try:
+                await channel.send(
+                    notice_text,
+                    allowed_mentions=discord.AllowedMentions(users=[interaction.user]),
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.exception(
+                    "Could not announce reopen in channel %s",
+                    ticket.channel_id,
+                )
+
+        await bot.flush_ticket_logs(ticket.guild_id)
+        if not control_updated:
+            return await interaction.followup.send(
+                "O ticket foi reaberto, mas não foi possível atualizar a mensagem "
+                "de controle. Os controles serão reparados na próxima inicialização.",
+                ephemeral=True,
             )
         await interaction.followup.send(
-            confirmation,
+            "✅ Ticket reaberto e fechamento automático cancelado.",
             ephemeral=True,
         )
 
@@ -916,7 +1372,7 @@ class TicketArchivedView(ui.View):
             )
 
         embed = criar_embed_status_ticket(
-            interaction.message.embeds[0],
+            interaction.message.embeds[0] if interaction.message.embeds else None,
             ticket,
         )
         try:
@@ -953,7 +1409,10 @@ async def archive_ticket_channel(
     store: TicketConfigStore,
     config: TicketPanelConfig,
     guild: discord.Guild,
+    *,
+    ticket_bot: TicketBot | None = None,
 ) -> TicketRecord:
+    active_bot = ticket_bot or bot
     archive_category = guild.get_channel(config.archive_category_id)
     if not isinstance(archive_category, discord.CategoryChannel):
         raise ValueError("A categoria de arquivamento não está configurada.")
@@ -1002,25 +1461,31 @@ async def archive_ticket_channel(
             )
         store.cancel_close_ticket(ticket.channel_id)
         raise
-    embed = criar_embed_status_ticket(message.embeds[0], archived_ticket)
+    embed = criar_embed_status_ticket(
+        message.embeds[0] if message.embeds else None,
+        archived_ticket,
+    )
     await message.edit(
         embed=embed,
         view=TicketArchivedView(store, archived_ticket),
     )
-    await bot.flush_ticket_logs(ticket.guild_id)
+    await active_bot.flush_ticket_logs(ticket.guild_id)
     return archived_ticket
 
 
 async def send_ticket_rating_request(
     ticket: TicketRecord,
     config: TicketPanelConfig,
+    *,
+    ticket_bot: TicketBot | None = None,
 ) -> None:
+    active_bot = ticket_bot or bot
     if config.ratings_channel_id is None:
         return
     try:
-        requester = await bot.fetch_user(ticket.creator_id)
+        requester = await active_bot.fetch_user(ticket.creator_id)
         staff_id = ticket.assigned_staff_id or ticket.closed_by_id
-        staffer = await bot.fetch_user(staff_id) if staff_id else None
+        staffer = await active_bot.fetch_user(staff_id) if staff_id else None
         embed = discord.Embed(
             title="🌟 Avalie o seu atendimento",
             description=(
@@ -2628,8 +3093,9 @@ async def ajuda(ctx: commands.Context):
         name="No painel e nos tickets",
         value=(
             "Abra um ticket de denúncia ou suporte, use **Assumir Ticket** e "
-            "**Fechar Ticket** (com resumo obrigatório), reabra tickets "
-            "arquivados e avalie o atendimento opcionalmente por DM."
+            "**Fechar Ticket** (com resumo obrigatório; o ticket permanece ativo "
+            "por 10 minutos com timer no chat antes de arquivar), reabra tickets "
+            "em encerramento ou arquivados e avalie o atendimento opcionalmente por DM."
         ),
         inline=False,
     )
